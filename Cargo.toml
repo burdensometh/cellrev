@@ -1,0 +1,19 @@
+[package]
+name = "cellrev"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded column segments with row-level delta and delete vectors"
+license = "MIT"
+
+[lib]
+name = "cellrev"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cellrev"
+path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+
