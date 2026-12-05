@@ -1,5 +1,5 @@
 use crate::error::{CellRevError, Result};
-use crate::scan::{exact_rows_by_id, ScanMetrics};
+use crate::scan::{exact_rows_by_id, predicate_matches, Predicate, ScanMetrics};
 use crate::segment::codec::{checksum, read_file, Decoder};
 use crate::types::Row;
 use crate::visibility::{Catalog, PinnedView};
@@ -150,6 +150,32 @@ impl Verifier {
         Ok(())
     }
 
+    /// Prove that summary-driven pruning is exact for one predicate: the
+    /// optimized plan (which may skip pages purely from the persisted page
+    /// summary) must return exactly the rows the slow row-by-row interpreter
+    /// would return. Skipping a page must never hide a live matching row.
+    pub fn compare_pruned_scan(view: &PinnedView, predicate: &Predicate) -> Result<()> {        let optimized = crate::scan::Scanner::scan(
+            view,
+            crate::scan::ScanOptions {
+                predicate: predicate.clone(),
+                ..crate::scan::ScanOptions::default()
+            },
+        )?;
+        let materialized = SlowInterpreter::materialize(view)?;
+        let expected: Vec<Row> = materialized
+            .into_iter()
+            .filter(|row| predicate_matches(predicate, &row.values))
+            .collect();
+        if optimized.rows != expected {
+            return Err(CellRevError::Conflict(format!(
+                "pruned scan disagrees with slow interpreter: {} vs {} rows",
+                optimized.rows.len(),
+                expected.len()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn plan_segment_repair(path: impl AsRef<Path>) -> Result<RepairPlan> {
         let path = path.as_ref();
         let bytes = read_file(path)?;
@@ -220,6 +246,7 @@ impl SlowInterpreter {
             delta_vectors_consulted: (view.segment().row_count() * view.vectors().len()) as u64,
             delta_cells_applied: 0,
             deleted_rows_seen: (view.segment().row_count() - rows.len()) as u64,
+            delta_pages_skipped_by_summary: 0,
         };
         Ok((rows, metrics))
     }
@@ -261,6 +288,8 @@ fn inspect_orphans(root: &Path, referenced: &BTreeSet<PathBuf>, report: &mut Ver
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
+        // `.cpi` page-delta summaries are derived, rebuildable caches that no
+        // manifest references; they are never treated as orphans.
         let managed = name.ends_with(".crs")
             || name.ends_with(".crd")
             || name.ends_with(".crm")

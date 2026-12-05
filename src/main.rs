@@ -224,9 +224,10 @@ fn scan(
         println!("{}", row.to_json(view.segment().schema()));
     }
     println!(
-        "{{\"pages_considered\":{},\"pages_skipped\":{},\"rows_materialized\":{},\"rows_returned\":{}}}",
+        "{{\"pages_considered\":{},\"pages_skipped\":{},\"summary_skips\":{},\"rows_materialized\":{},\"rows_returned\":{}}}",
         result.metrics.pages_considered,
         result.metrics.pages_skipped,
+        result.metrics.delta_pages_skipped_by_summary,
         result.metrics.rows_materialized,
         result.metrics.rows_returned
     );

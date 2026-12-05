@@ -1,8 +1,8 @@
-use crate::delta::DeltaVector;
+use crate::delta::{DeltaIndex, DeltaVector};
 use crate::error::{CellRevError, Result};
 use crate::segment::codec::{atomic_write, checksum, read_file, Decoder, Encoder};
 use crate::segment::Segment;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -99,6 +99,7 @@ pub struct PinnedView {
     manifest: Arc<Manifest>,
     segment: Arc<Segment>,
     vectors: Arc<Vec<DeltaVector>>,
+    index: Arc<DeltaIndex>,
 }
 
 impl PinnedView {
@@ -112,6 +113,11 @@ impl PinnedView {
 
     pub fn vectors(&self) -> &[DeltaVector] {
         &self.vectors
+    }
+
+    /// Persistent page-level delta summary for this pinned snapshot.
+    pub fn index(&self) -> &DeltaIndex {
+        &self.index
     }
 
     pub fn revision(&self) -> u64 {
@@ -407,11 +413,65 @@ impl Catalog {
             }
             vectors.push(vector);
         }
+        let index = self.load_page_index(&manifest, &segment, &vectors)?;
         Ok(PinnedView {
             manifest: Arc::new(manifest),
             segment: Arc::new(segment),
             vectors: Arc::new(vectors),
+            index: Arc::new(index),
         })
+    }
+
+    /// Load the persisted page delta summary, or rebuild it when the file is
+    /// missing, damaged, or does not describe the exact visible generation set.
+    /// A stale or corrupt summary must never be trusted for pruning, so any
+    /// disagreement falls back to a full recomputation from the vectors.
+    fn load_page_index(
+        &self,
+        manifest: &Manifest,
+        segment: &Segment,
+        vectors: &[DeltaVector],
+    ) -> Result<DeltaIndex> {
+        let expected_signature = delta_signature(vectors)?;
+        let path = self.page_index_path(manifest);
+        if let Ok(mut loaded) = DeltaIndex::open(&path, segment) {
+            if let Some(resume) = loaded.shared_prefix(&expected_signature) {
+                // Replay only the vectors appended since the cached generation
+                // set; the shared prefix is already folded into every page.
+                let mut complete = true;
+                for vector in &vectors[resume..] {
+                    if loaded.apply_vector(segment, vector).is_err() {
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete && loaded.matches_signature(&expected_signature) {
+                    let _ = loaded.write(&path);
+                    return Ok(loaded);
+                }
+            }
+        }
+        let index = DeltaIndex::build(segment, vectors)?;
+        if index.vector_signature() != expected_signature.as_slice() {
+            return Err(CellRevError::Delta(
+                "rebuilt page delta index does not match visible vectors".into(),
+            ));
+        }
+        // Best-effort persistence: a failed write simply leaves the next pin
+        // to rebuild. Correctness never depends on the file being present.
+        let _ = index.write(&path);
+        Ok(index)
+    }
+
+    /// Fixed per-segment-lineage cache path. The cached signature, not the file
+    /// name, decides whether it can be trusted; a newer manifest just replays
+    /// the appended vectors onto it in place.
+    fn page_index_path(&self, manifest: &Manifest) -> PathBuf {
+        self.root.join(format!(
+            ".page-index-{}-{:016x}.cpi",
+            sanitize_component(&manifest.segment_id),
+            manifest.schema_fingerprint
+        ))
     }
 
     fn install_manifest(&self, manifest: &Manifest) -> Result<()> {
@@ -543,6 +603,31 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
     };
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// Signature of the visible vectors: generation plus exact content checksum.
+/// A persisted page summary is only trusted when this matches byte for byte.
+fn delta_signature(vectors: &[DeltaVector]) -> Result<Vec<(u64, u64)>> {
+    let mut signature = Vec::with_capacity(vectors.len());
+    for vector in vectors {
+        signature.push((vector.generation(), vector.content_checksum()?));
+    }
+    Ok(signature)
+}
+
+/// Length of the longest common prefix, or `None` when the first entries
+/// already differ. A shared prefix means the newer vectors can be applied
+/// incrementally instead of rebuilding the whole summary.
+fn sanitize_component(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn make_catalog_relative(root: &Path, target: &Path) -> Result<String> {

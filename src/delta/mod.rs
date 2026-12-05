@@ -9,7 +9,9 @@ mod history;
 mod index;
 
 pub use history::{CellEvent, CellEventKind, DeltaHistory, RowHistory};
-pub use index::{CellRevision, DeltaIndex, PageDeltaSummary, RowRevision};
+pub use index::{
+    CellRevision, DeltaColumnZone, DeltaIndex, PageDeltaSummary, RowRevision,
+};
 
 const MAGIC: &[u8; 4] = b"CRDV";
 const VERSION: u16 = 2;

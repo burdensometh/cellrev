@@ -1,7 +1,7 @@
-use super::{zone_may_match, Predicate, ScanOptions};
+use super::{effective_zone_may_match, zone_may_match, ScanOptions};
 use crate::error::{CellRevError, Result};
 use crate::visibility::PinnedView;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageDecisionKind {
@@ -91,47 +91,20 @@ impl ScanPlanner {
         };
         let mut predicate_columns = BTreeSet::new();
         options.predicate.referenced_columns(&mut predicate_columns);
-        let page_size = view.segment().page_size() as usize;
-        let mut touches: BTreeMap<usize, BTreeMap<u64, BTreeSet<u64>>> = BTreeMap::new();
-        for vector in view.vectors() {
-            let row_ids = vector
-                .updates()
-                .keys()
-                .chain(vector.deletes().iter())
-                .copied()
-                .collect::<BTreeSet<_>>();
-            for row_id in row_ids {
-                let row_index = view
-                    .segment()
-                    .rows()
-                    .binary_search_by_key(&row_id, |row| row.row_id)
-                    .map_err(|_| {
-                        CellRevError::Delta(format!("visible vector touches missing row {row_id}"))
-                    })?;
-                touches
-                    .entry(row_index / page_size)
-                    .or_default()
-                    .entry(vector.generation())
-                    .or_default()
-                    .insert(row_id);
-            }
-        }
         let mut pages = Vec::with_capacity(view.segment().pages().len());
         let mut planned_reads = 0;
         let mut planned_skips = 0;
         for (page_index, page) in view.segment().pages().iter().enumerate() {
-            let page_touches = touches.get(&page_index);
-            let touching_generations = page_touches
-                .into_iter()
-                .flat_map(|by_generation| by_generation.keys().copied())
-                .collect::<Vec<_>>();
-            let touching_rows = page_touches
-                .into_iter()
-                .flat_map(|by_generation| by_generation.values())
-                .flat_map(|rows| rows.iter().copied())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
+            // Touching rows and generations come straight from the persisted
+            // page summary, so planning no longer rescans every delta vector
+            // for every page.
+            let (touching_generations, touching_rows) = match view.index().page(page_index) {
+                Some(summary) if summary.has_touches() => (
+                    vec![summary.first_generation, summary.last_generation],
+                    summary.touched_rows.iter().copied().collect::<Vec<_>>(),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
             let base_may_match = zone_may_match(&options.predicate, page);
             let (decision, reason) = if !options.enable_pruning {
                 (
@@ -143,6 +116,23 @@ impl ScanPlanner {
                     PageDecisionKind::ReadBaseMayMatch,
                     "base zone maps cannot exclude the predicate".to_owned(),
                 )
+            } else if let Some(summary) = view.index().page(page_index) {
+                if !effective_zone_may_match(&options.predicate, page, summary) {
+                    (
+                        PageDecisionKind::SkipProvenEmpty,
+                        "base zone maps exclude the predicate and the page delta summary keeps every live update outside its bounds".to_owned(),
+                    )
+                } else if summary.has_touches() {
+                    (
+                        PageDecisionKind::ReadDeltaMayEnter,
+                        "base bounds exclude the predicate but the page delta summary admits overlay values".to_owned(),
+                    )
+                } else {
+                    (
+                        PageDecisionKind::SkipProvenEmpty,
+                        "base bounds exclude the predicate and no visible delta touches the page".to_owned(),
+                    )
+                }
             } else if !touching_rows.is_empty() {
                 (
                     PageDecisionKind::ReadDeltaMayEnter,

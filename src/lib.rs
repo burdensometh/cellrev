@@ -16,7 +16,10 @@ pub mod verify;
 pub mod visibility;
 
 pub use compact::{CompactOptions, CompactResult, CompactionPlan, Compactor, FaultPoint};
-pub use delta::{DeltaBuilder, DeltaHistory, DeltaIndex, DeltaVector};
+pub use delta::{
+    CellRevision, DeltaBuilder, DeltaColumnZone, DeltaHistory, DeltaIndex, DeltaVector,
+    PageDeltaSummary, RowRevision,
+};
 pub use error::{CellRevError, Result};
 pub use scan::{CompareOp, Predicate, ScanMetrics, ScanOptions, ScanPlan, ScanResult, Scanner};
 pub use segment::{LegacyV1, Segment, SegmentBuilder, SegmentFormat, SegmentInspector};

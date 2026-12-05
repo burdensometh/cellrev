@@ -217,6 +217,9 @@ impl Workload {
                 },
             )?;
             let optimized_duration = optimized_start.elapsed();
+            // Any pruning decision, including a summary-driven page skip, must
+            // reproduce the slow row-by-row interpreter exactly.
+            Verifier::compare_pruned_scan(&view, &predicate)?;
             let reference_start = Instant::now();
             let reference = Scanner::scan(
                 &view,

@@ -6,6 +6,7 @@ The repository is deliberately self-contained. It uses only the Rust standard li
 
 - `.crs`: native v2 or real legacy v1 column segment;
 - `.crd`: sparse per-row, per-column update and delete vector;
+- `.cpi`: checksummed page-level delta summary derived from those vectors;
 - `.crm`: immutable catalog manifest;
 - `CURRENT`: checksummed pointer to the active manifest.
 
@@ -26,7 +27,7 @@ cargo run -- inspect /tmp/cellrev-demo
 
 A base row ID is stable within a segment lineage. Delta generations are strictly increasing and carry the base schema fingerprint. A delete at a visible generation dominates updates in that and all later visible generations. One scan uses one pinned manifest even if a newer manifest is published concurrently.
 
-Page zone maps are exact derived metadata. Predicate pruning is conservative: when a base page cannot match, CellRev still interprets every visible delta touching that page before skipping it. The verifier also contains a separate row-by-row interpreter for differential comparison. Compaction materializes a pinned view, syncs and reopens the replacement, then atomically swaps the manifest. Old manifests and their files remain readable until an explicit retention policy is introduced.
+Page zone maps are exact derived metadata. Predicate pruning is conservative, and the delta overlay is summarised per page: every visible generation folds its final update values, null counts, and delete set into a persistent page summary (`.cpi`). When a base page cannot match, CellRev tests the summary's merged bounds directly and can skip the page without interpreting any delta row; only live touched rows whose column bounds still admit the predicate are materialised. A summary records the exact vector generation/content signature it was built from, so appending a generation replays it incrementally onto the affected pages only; a missing, corrupt, stale, or unknown-version summary is rebuilt from the vectors rather than trusted. The verifier contains a separate row-by-row interpreter and a `compare_pruned_scan` differential check, so any summary-driven skip must return exactly the rows the slow interpreter would. Compaction materializes a pinned view, syncs and reopens the replacement, then atomically swaps the manifest. Old manifests and their files remain readable until an explicit retention policy is introduced.
 
 The legacy command writes the actual v1 row-major format used by the compatibility reader:
 

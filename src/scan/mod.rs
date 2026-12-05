@@ -124,6 +124,7 @@ pub struct ScanMetrics {
     pub delta_vectors_consulted: u64,
     pub delta_cells_applied: u64,
     pub deleted_rows_seen: u64,
+    pub delta_pages_skipped_by_summary: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +249,32 @@ fn page_may_match(
     if zone_may_match(predicate, page) {
         return Ok(true);
     }
+    // The persisted page summary answers the overlay question directly: if the
+    // merged base+overlay bounds cannot match, skip without interpreting any
+    // delta row on this page. This is the common case that used to force a
+    // row-by-row explanation of the whole page.
+    if let Some(summary) = view.index().page(page_index) {
+        if !effective_zone_may_match(predicate, page, summary) {
+            metrics.delta_pages_skipped_by_summary += 1;
+            return Ok(false);
+        }
+        if summary.has_touches() {
+            // Only live touched rows can differ from the base, and the summary
+            // knows exactly which those are. Materialize those and test them
+            // rather than walking every visible vector for the entire page.
+            for row_id in summary.live_touched_rows() {
+                let base = view.segment().row(row_id).ok_or_else(|| {
+                    CellRevError::Row(format!("missing touched row {row_id}"))
+                })?;
+                if let Some(row) = materialize_row(view, base, metrics)? {
+                    if evaluate(predicate, &row.values) == Truth::True {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        }
+    }
     let page_size = view.segment().page_size() as usize;
     let start = page_index * page_size;
     let end = (start + page_size).min(view.segment().rows().len());
@@ -279,6 +306,82 @@ fn page_may_match(
         }
     }
     Ok(false)
+}
+
+/// Conservative test: can any *live* row on this page match the predicate
+/// once delta overrides are folded in? The base zone map has already been
+/// excluded, so this only needs the overlay values. Zone bounds are merged
+/// conservatively (updated values are unioned with base bounds, and deleted
+/// rows still contribute their base values): a superset zone that cannot match
+/// is a safe skip, never a false negative.
+fn effective_zone_may_match(
+    predicate: &Predicate,
+    page: &PageStats,
+    summary: &crate::delta::PageDeltaSummary,
+) -> bool {
+    match predicate {
+        Predicate::All => true,
+        Predicate::Compare { column, op, value } => merged_column_zone(page, summary, *column)
+            .map(|zone| compare_zone(&zone, *op, value))
+            .unwrap_or(true),
+        Predicate::IsNull { column } => merged_column_zone(page, summary, *column)
+            .map(|zone| zone.null_count > 0)
+            .unwrap_or(true),
+        Predicate::IsNotNull { column } => merged_column_zone(page, summary, *column)
+            .map(|zone| zone.non_null_count > 0)
+            .unwrap_or(true),
+        Predicate::And(left, right) => {
+            effective_zone_may_match(left, page, summary)
+                && effective_zone_may_match(right, page, summary)
+        }
+        Predicate::Or(left, right) => {
+            effective_zone_may_match(left, page, summary)
+                || effective_zone_may_match(right, page, summary)
+        }
+        Predicate::Not(_) => true,
+    }
+}
+
+fn merged_column_zone(
+    page: &PageStats,
+    summary: &crate::delta::PageDeltaSummary,
+    column: usize,
+) -> Option<ZoneMap> {
+    let base = page.columns.get(column)?;
+    let Some(overlay) = summary.column_zone(column) else {
+        return Some(base.clone());
+    };
+    // A column where the live overlay is all-null contributes no comparable
+    // bounds; the merged bounds stay exactly those of the base. Updated rows
+    // in this column are nulls, which zone comparison already treats as
+    // non-matching, so no widening is required.
+    let min = match (&base.min, &overlay.min) {
+        (Some(left), Some(right)) => Some(match left.same_type_compare(right) {
+            Some(std::cmp::Ordering::Greater) => right.clone(),
+            _ => left.clone(),
+        }),
+        (Some(value), None) | (None, Some(value)) => Some(value.clone()),
+        (None, None) => None,
+    };
+    let max = match (&base.max, &overlay.max) {
+        (Some(left), Some(right)) => Some(match left.same_type_compare(right) {
+            Some(std::cmp::Ordering::Less) => right.clone(),
+            _ => left.clone(),
+        }),
+        (Some(value), None) | (None, Some(value)) => Some(value.clone()),
+        (None, None) => None,
+    };
+    // Bounds union covers untouched rows (base values), touched rows whose
+    // updated column is elsewhere (base values), and live updated rows
+    // (overlay values). Null counts are added as an upper bound: required so a
+    // freshly null-updated column still widens `IsNull`, and never consulted by
+    // range comparisons, which ignore nulls.
+    Some(ZoneMap {
+        min,
+        max,
+        null_count: base.null_count.saturating_add(overlay.null_count),
+        non_null_count: base.non_null_count.saturating_add(overlay.non_null_count),
+    })
 }
 
 pub(crate) fn zone_may_match(predicate: &Predicate, page: &PageStats) -> bool {
@@ -353,6 +456,12 @@ impl Truth {
             Truth::Unknown => Truth::Unknown,
         }
     }
+}
+
+/// Predicate truth in the ordinary two-valued sense used by result rows:
+/// `Unknown` (null comparison) is treated as not matching.
+pub fn predicate_matches(predicate: &Predicate, values: &[Value]) -> bool {
+    evaluate(predicate, values) == Truth::True
 }
 
 fn evaluate(predicate: &Predicate, values: &[Value]) -> Truth {
