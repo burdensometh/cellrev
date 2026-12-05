@@ -1,6 +1,7 @@
 use cellrev::{
     Catalog, Column, CompactOptions, Compactor, CompareOp, DataType, DeltaBuilder, LegacyV1,
-    Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, Value, Verifier,
+    PollOutcome, Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder,
+    SubscriptionStore, Value, Verifier,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,13 @@ fn run() -> cellrev::Result<()> {
             let output = required_path(args.next(), "legacy output")?;
             write_legacy(&output)
         }
+        "subscribe" => {
+            let action = args.next().ok_or_else(|| {
+                cellrev::CellRevError::NotFound("missing subscribe action".into())
+            })?;
+            let directory = required_path(args.next(), "catalog directory")?;
+            subscribe(&action, &directory, args)
+        }
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -65,7 +73,125 @@ fn print_usage() {
     println!("  cellrev compact <catalog-dir>");
     println!("  cellrev verify <catalog-dir>");
     println!("  cellrev legacy <output.crs>");
+    println!("  cellrev subscribe <create|poll|ack|resync|list> <catalog-dir> ...");
     println!("operators: eq ne lt le gt ge; value 'null' maps to is-null for eq");
+}
+
+fn subscribe<I>(action: &str, directory: &Path, mut args: I) -> cellrev::Result<()>
+where
+    I: Iterator<Item = String>,
+{
+    let catalog = Catalog::open(directory)?;
+    let store = SubscriptionStore::new(&catalog);
+    match action {
+        "create" => {
+            let subscriber_id = required_string(args.next(), "subscriber id")?;
+            let view = catalog.pin()?;
+            let mut projection = Vec::new();
+            for name in args {
+                let index = view.segment().schema().index_of(&name).ok_or_else(|| {
+                    cellrev::CellRevError::Predicate(format!("unknown column {name}"))
+                })?;
+                projection.push(index);
+            }
+            let state = store.subscribe(&catalog, &subscriber_id, projection)?;
+            println!(
+                "{{\"subscriber\":\"{}\",\"projection\":{:?},\"cursor\":{}}}",
+                state.subscriber_id, state.projection, state.cursor.generation
+            );
+            Ok(())
+        }
+        "list" => {
+            for state in store.list()? {
+                println!(
+                    "{{\"subscriber\":\"{}\",\"projection\":{:?},\"generation\":{},\"sequence\":{}}}",
+                    state.subscriber_id,
+                    state.projection,
+                    state.cursor.generation,
+                    state.cursor.sequence
+                );
+            }
+            Ok(())
+        }
+        "poll" => {
+            let subscriber_id = required_string(args.next(), "subscriber id")?;
+            let max_events = args
+                .next()
+                .map(|text| {
+                    text.parse::<usize>()
+                        .map_err(|_| cellrev::CellRevError::Schema(format!("bad limit {text}")))
+                })
+                .transpose()?;
+            match store.poll(&catalog, &subscriber_id, max_events)? {
+                PollOutcome::CaughtUp {
+                    cursor,
+                    view_revision,
+                } => {
+                    println!(
+                        "{{\"caught_up\":true,\"generation\":{},\"sequence\":{},\"revision\":{}}}",
+                        cursor.generation, cursor.sequence, view_revision
+                    )
+                }
+                PollOutcome::Events(batch) => {
+                    for event in &batch.events {
+                        println!("{}", event.to_json());
+                    }
+                    println!(
+                        "{{\"next_generation\":{},\"next_sequence\":{},\"revision\":{}}}",
+                        batch.next_cursor.generation,
+                        batch.next_cursor.sequence,
+                        batch.view_revision
+                    );
+                }
+                PollOutcome::ResyncRequired(instruction) => {
+                    println!("{}", instruction.to_json());
+                }
+            }
+            Ok(())
+        }
+        "ack" => {
+            let subscriber_id = required_string(args.next(), "subscriber id")?;
+            let generation = required_u64(args.next(), "generation")?;
+            let sequence = required_u64(args.next(), "sequence")?;
+            let state = store.acknowledge(
+                &catalog,
+                &subscriber_id,
+                cellrev::SubscriptionCursor {
+                    generation,
+                    sequence,
+                },
+            )?;
+            println!(
+                "{{\"subscriber\":\"{}\",\"generation\":{},\"sequence\":{}}}",
+                state.subscriber_id, state.cursor.generation, state.cursor.sequence
+            );
+            Ok(())
+        }
+        "resync" => {
+            let subscriber_id = required_string(args.next(), "subscriber id")?;
+            let instruction = store.request_resync(&catalog, &subscriber_id)?;
+            println!("{}", instruction.to_json());
+            let state = store.complete_resync(&catalog, &subscriber_id, &instruction.position)?;
+            println!(
+                "{{\"resumed_subscriber\":\"{}\",\"generation\":{},\"sequence\":{}}}",
+                state.subscriber_id, state.cursor.generation, state.cursor.sequence
+            );
+            Ok(())
+        }
+        other => Err(cellrev::CellRevError::NotFound(format!(
+            "unknown subscribe action {other:?}"
+        ))),
+    }
+}
+
+fn required_string(value: Option<String>, label: &str) -> cellrev::Result<String> {
+    value.ok_or_else(|| cellrev::CellRevError::NotFound(format!("missing {label}")))
+}
+
+fn required_u64(value: Option<String>, label: &str) -> cellrev::Result<u64> {
+    let text = required_string(value, label)?;
+    text.parse::<u64>()
+        .map_err(|_| cellrev::CellRevError::Schema(format!("{label} {text:?} is not a u64")))
 }
 
 fn required_path(value: Option<String>, label: &str) -> cellrev::Result<PathBuf> {

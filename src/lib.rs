@@ -11,6 +11,7 @@ pub mod delta;
 pub mod error;
 pub mod scan;
 pub mod segment;
+pub mod subscription;
 pub mod types;
 pub mod verify;
 pub mod visibility;
@@ -20,6 +21,10 @@ pub use delta::{DeltaBuilder, DeltaHistory, DeltaIndex, DeltaVector};
 pub use error::{CellRevError, Result};
 pub use scan::{CompareOp, Predicate, ScanMetrics, ScanOptions, ScanPlan, ScanResult, Scanner};
 pub use segment::{LegacyV1, Segment, SegmentBuilder, SegmentFormat, SegmentInspector};
+pub use subscription::{
+    CellChange, CellChangeKind, ChangeEvent, PollOutcome, PolledEvents, ResyncInstruction,
+    ResyncPosition, SnapshotRow, SubscriptionCursor, SubscriptionState, SubscriptionStore,
+};
 pub use types::{Column, DataType, Row, Schema, Value};
 pub use verify::{
     DifferentialRun, Issue, IssueKind, RepairAction, RepairPlan, ReportFormat, ReportRenderer,

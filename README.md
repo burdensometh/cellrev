@@ -36,3 +36,42 @@ cargo run -- legacy /tmp/cellrev-v1.crs
 
 The verifier distinguishes row-bearing corruption from a damaged statistics section when producing a repair plan. It never proposes reconstructing cell payloads from statistics.
 
+## Projected subscriptions
+
+The `subscription` module turns the committed delta log into a durable,
+multi-subscriber change stream. Each subscriber owns an independent state file
+under `subscriptions/<id>.crsub` (magic `CRSB`, checksummed) that pins a column
+projection and a confirmed cursor.
+
+```bash
+cellrev subscribe create <dir> <id> <column>...
+cellrev subscribe poll   <dir> <id> [max-events]
+cellrev subscribe ack    <dir> <id> <generation> <sequence>
+cellrev subscribe resync <dir> <id>
+cellrev subscribe list   <dir>
+```
+
+Delivery rules:
+
+- events follow strictly increasing committed generations; within a generation
+  rows are ordered by stable row id and assigned per-subscriber, per-generation
+  sequence numbers;
+- each projected cell is one of three explicit states: a set (an assigned
+  value, including explicit `NULL`, with its previous value), `unchanged` when
+  the generation touched the row but not that column, or a row-level delete
+  (delete dominates and carries no cells; an update after delete is never
+  delivered);
+- the same confirmed cursor always replays the same event order because every
+  poll re-pins the catalog and recomputes events deterministically — there is no
+  in-memory log;
+- subscribers confirm independently, so one subscriber's acknowledgement cannot
+  skip or move another;
+- compaction never replays a consumed vector as an update. When a subscriber's
+  cursor falls behind the manifest `compacted_through` watermark, `poll` returns
+  a `ResyncRequired` instruction carrying the full projected snapshot at the
+  current revision, the first missing generation, the first still-retained
+  generation, and an explicit resume cursor; applying the snapshot and calling
+  `resync` moves the cursor exactly to the watermark and streaming continues
+  from retained generations.
+
+
