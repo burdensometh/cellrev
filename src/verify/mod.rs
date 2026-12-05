@@ -264,13 +264,24 @@ fn inspect_orphans(root: &Path, referenced: &BTreeSet<PathBuf>, report: &mut Ver
         let managed = name.ends_with(".crs")
             || name.ends_with(".crd")
             || name.ends_with(".crm")
-            || name.ends_with(".tmp");
+            || name.ends_with(".tmp")
+            || name == "segment.partial"
+            || name == "marker.crm";
         if managed && !referenced.contains(&path) {
+            let in_staging = path
+                .components()
+                .any(|component| component.as_os_str() == ".staging");
             report.issues.push(Issue {
                 kind: IssueKind::OrphanFile,
                 path: Some(path.clone()),
-                message: "file is not referenced by retained manifest history".into(),
-                recoverable: name.ends_with(".tmp"),
+                message: if in_staging {
+                    "unreferenced compaction staging artifact is recoverable".into()
+                } else {
+                    "file is not referenced by retained manifest history".into()
+                },
+                // Staging artifacts can always be removed or completed by
+                // recovery; other orphans need manual judgement.
+                recoverable: in_staging || name.ends_with(".tmp"),
             });
         }
     }

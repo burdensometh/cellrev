@@ -36,7 +36,23 @@ fn run() -> cellrev::Result<()> {
         }
         "compact" => {
             let directory = required_path(args.next(), "catalog directory")?;
-            compact(&directory)
+            let budget = match args.next() {
+                Some(text) => Some(text.parse::<usize>().map_err(|_| {
+                    cellrev::CellRevError::Predicate(format!(
+                        "compaction budget {text:?} is not a byte count"
+                    ))
+                })?),
+                None => None,
+            };
+            compact(&directory, budget)
+        }
+        "recover" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            recover(&directory)
+        }
+        "abandon" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            abandon(&directory)
         }
         "verify" => {
             let directory = required_path(args.next(), "catalog directory")?;
@@ -62,7 +78,9 @@ fn print_usage() {
     println!("  cellrev demo <catalog-dir>");
     println!("  cellrev inspect <catalog-dir>");
     println!("  cellrev scan <catalog-dir> [column op value]");
-    println!("  cellrev compact <catalog-dir>");
+    println!("  cellrev compact <catalog-dir> [memory-budget-bytes]");
+    println!("  cellrev recover <catalog-dir>");
+    println!("  cellrev abandon <catalog-dir>");
     println!("  cellrev verify <catalog-dir>");
     println!("  cellrev legacy <output.crs>");
     println!("operators: eq ne lt le gt ge; value 'null' maps to is-null for eq");
@@ -233,22 +251,48 @@ fn scan(
     Ok(())
 }
 
-fn compact(directory: &Path) -> cellrev::Result<()> {
+fn compact(directory: &Path, memory_budget: Option<usize>) -> cellrev::Result<()> {
     let catalog = Catalog::open(directory)?;
     let revision = catalog.current_manifest()?.revision;
     let output = directory.join(format!("base-compacted-r{}.crs", revision + 1));
     let mut options = CompactOptions::new(&output);
     options.expected_revision = Some(revision);
+    if let Some(budget) = memory_budget {
+        options = options.memory_budget(budget);
+    }
     let result = Compactor::compact(&catalog, options)?;
     println!(
-        "{{\"previous_revision\":{},\"new_revision\":{},\"compacted_through\":{},\"input_rows\":{},\"output_rows\":{},\"replacement\":\"{}\"}}",
+        "{{\"previous_revision\":{},\"new_revision\":{},\"compacted_through\":{},\"input_rows\":{},\"output_rows\":{},\"frames\":{},\"peak_buffered_bytes\":{},\"memory_budget_bytes\":{},\"replacement\":\"{}\"}}",
         result.previous_revision,
         result.new_revision,
         result.compacted_through,
         result.input_rows,
         result.output_rows,
+        result.frames_written,
+        result.peak_buffered_bytes,
+        result.memory_budget_bytes,
         escape(&result.replacement_path)
     );
+    Ok(())
+}
+
+fn recover(directory: &Path) -> cellrev::Result<()> {
+    let catalog = Catalog::open(directory)?;
+    let outcomes = Compactor::recover_pending(&catalog)?;
+    if outcomes.is_empty() {
+        println!("{{\"staged\":0}}");
+        return Ok(());
+    }
+    for outcome in &outcomes {
+        println!("{{\"outcome\":\"{:?}\"}}", outcome);
+    }
+    Ok(())
+}
+
+fn abandon(directory: &Path) -> cellrev::Result<()> {
+    let catalog = Catalog::open(directory)?;
+    let tokens = Compactor::abandon_staged(&catalog)?;
+    println!("{{\"abandoned\":{}}}", tokens.len());
     Ok(())
 }
 

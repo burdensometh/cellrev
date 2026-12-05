@@ -1,7 +1,7 @@
 use crate::error::{CellRevError, Result};
 use crate::types::{DataType, Schema, Value};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,70 @@ pub fn checksum(bytes: &[u8]) -> u64 {
         state = state.wrapping_mul(0x100000001b3);
     }
     state
+}
+
+/// Streaming counterpart of [`checksum`]: it produces the same FNV-1a digest
+/// while bytes are written incrementally, so a flushed frame never has to be
+/// fully buffered again just to be checksummed.
+pub struct ChecksumWriter<W> {
+    inner: W,
+    state: u64,
+    written: u64,
+}
+
+impl<W: Write> ChecksumWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            state: 0xcbf29ce484222325u64,
+            written: 0,
+        }
+    }
+
+    pub fn checksum(&self) -> u64 {
+        self.state
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.written
+    }
+
+    /// Restarts the running checksum and byte counter, e.g. at the start of a
+    /// new checksummed frame.
+    pub fn reset(&mut self) {
+        self.state = 0xcbf29ce484222325u64;
+        self.written = 0;
+    }
+
+    #[allow(dead_code)]
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    #[allow(dead_code)]
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        for byte in &buf[..count] {
+            self.state ^= u64::from(*byte);
+            self.state = self.state.wrapping_mul(0x100000001b3);
+        }
+        self.written = self.written.saturating_add(count as u64);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 pub fn read_file(path: &Path) -> Result<Vec<u8>> {
@@ -278,6 +342,147 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// Encoder that streams directly into a writer (typically a file) while
+/// maintaining a running checksum, instead of accumulating a whole payload in
+/// memory. `StreamFrame::begin` reserves the frame header, the caller writes
+/// the payload, and `end` seeks back to fill in length and checksum.
+pub struct StreamEncoder<W> {
+    writer: ChecksumWriter<W>,
+}
+
+impl<W: Write + Seek> StreamEncoder<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer: ChecksumWriter::new(writer),
+        }
+    }
+
+    pub fn write_u8(&mut self, value: u8) -> Result<()> {
+        self.writer
+            .write_all(&[value])
+            .map_err(|error| CellRevError::io_unscoped(error))
+    }
+
+    #[allow(dead_code)]
+    pub fn write_u16(&mut self, value: u16) -> Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    pub fn write_u32(&mut self, value: u32) -> Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    pub fn write_u64(&mut self, value: u64) -> Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    pub fn write_i64(&mut self, value: i64) -> Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer
+            .write_all(bytes)
+            .map_err(CellRevError::io_unscoped)
+    }
+
+    pub fn write_string(&mut self, value: &str) -> Result<()> {
+        let length = u32::try_from(value.len())
+            .map_err(|_| CellRevError::InvalidFormat("string exceeds u32 length".into()))?;
+        self.write_u32(length)?;
+        self.write_bytes(value.as_bytes())
+    }
+
+    pub fn write_value(&mut self, value: &crate::types::Value) -> Result<()> {
+        use crate::types::Value;
+        match value {
+            Value::Null => self.write_u8(0),
+            Value::Int64(number) => {
+                self.write_u8(1)?;
+                self.write_i64(*number)
+            }
+            Value::Utf8(text) => {
+                self.write_u8(2)?;
+                self.write_string(text)
+            }
+            Value::Bool(flag) => {
+                self.write_u8(3)?;
+                self.write_u8(u8::from(*flag))
+            }
+        }
+    }
+
+    pub fn write_schema(&mut self, schema: &crate::types::Schema) -> Result<()> {
+        self.write_u32(schema.len() as u32)?;
+        for column in schema.columns() {
+            self.write_string(&column.name)?;
+            self.write_u8(column.data_type.tag())?;
+            self.write_u8(u8::from(column.nullable))?;
+        }
+        Ok(())
+    }
+
+    /// Begins an independently checksummed frame by reserving its 16-byte
+    /// header, returning a handle used to finalize it.
+    pub fn begin_frame(&mut self) -> Result<FrameHandle> {
+        let offset = self.position()?;
+        self.write_u64(0)?; // payload length, patched later
+        self.write_u64(0)?; // payload checksum, patched later
+        self.writer.reset();
+        Ok(FrameHandle {
+            offset,
+            header_bytes: 16,
+        })
+    }
+
+    /// Finalizes a frame: patches its length/checksum header and returns the
+    /// total frame size including the header.
+    pub fn end_frame(&mut self, handle: FrameHandle) -> Result<u64> {
+        let payload_checksum = self.writer.checksum();
+        let payload_len = self.writer.bytes_written();
+        let end = self.position()?;
+        self.writer
+            .get_mut()
+            .seek(SeekFrom::Start(handle.offset))
+            .map_err(CellRevError::io_unscoped)?;
+        self.writer
+            .get_mut()
+            .write_all(&payload_len.to_le_bytes())
+            .map_err(CellRevError::io_unscoped)?;
+        self.writer
+            .get_mut()
+            .write_all(&payload_checksum.to_le_bytes())
+            .map_err(CellRevError::io_unscoped)?;
+        self.writer
+            .get_mut()
+            .seek(SeekFrom::Start(end))
+            .map_err(CellRevError::io_unscoped)?;
+        Ok(handle.header_bytes + payload_len)
+    }
+
+    #[allow(dead_code)]
+    pub fn into_inner(self) -> W {
+        self.writer.into_inner()
+    }
+
+    /// Current byte position in the underlying writer.
+    pub fn position(&mut self) -> Result<u64> {
+        self.writer
+            .get_mut()
+            .stream_position()
+            .map_err(CellRevError::io_unscoped)
+    }
+
+    pub fn inner_file_mut(&mut self) -> &mut W {
+        self.writer.get_mut()
+    }
+}
+
+pub struct FrameHandle {
+    offset: u64,
+    header_bytes: u64,
+}
+
 pub fn temporary_sibling(path: &Path, suffix: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -285,4 +490,16 @@ pub fn temporary_sibling(path: &Path, suffix: &str) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("cellrev");
     parent.join(format!(".{name}.{suffix}"))
+}
+
+/// Fsyncs a directory so that a recent create, rename or unlink inside it
+/// survives a power loss. Best-effort on platforms that cannot open a
+/// directory for writing.
+pub fn sync_directory(path: &Path) -> Result<()> {
+    match File::open(path) {
+        Ok(directory) => directory
+            .sync_all()
+            .map_err(|error| CellRevError::io(path, error)),
+        Err(error) => Err(CellRevError::io(path, error)),
+    }
 }

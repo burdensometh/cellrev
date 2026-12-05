@@ -1,7 +1,11 @@
 pub(crate) mod codec;
 mod layout;
+pub(crate) mod streaming;
 
 pub use layout::{EnvelopeInspection, SectionDescriptor, SectionHealth, SegmentInspector};
+pub use streaming::{
+    decode_streaming, open_streaming, MemoryBudget, StreamingFinish, StreamingSegmentWriter,
+};
 
 use crate::error::{CellRevError, Result};
 use crate::types::{DataType, Row, Schema, Value};
@@ -12,11 +16,13 @@ use std::path::{Path, PathBuf};
 const NATIVE_MAGIC: &[u8; 4] = b"CRSG";
 const LEGACY_MAGIC: &[u8; 4] = b"CRV1";
 const NATIVE_VERSION: u16 = 2;
+const STREAMING_NATIVE_VERSION: u16 = streaming::STREAMING_VERSION;
 const LEGACY_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SegmentFormat {
     NativeV2,
+    NativeV3,
     LegacyV1,
 }
 
@@ -147,6 +153,24 @@ impl Segment {
         self.pages.iter().position(|page| page.contains(row_id))
     }
 
+    /// Returns the row slice covered by a persisted page. Streaming v3
+    /// segments can split a logical page across multiple frames, so pages are
+    /// located by their recorded row-id bounds rather than `index *
+    /// page_size`.
+    pub fn row_range_for_page(&self, page_index: usize) -> Option<std::ops::Range<usize>> {
+        let page = self.pages.get(page_index)?;
+        let start = self
+            .rows
+            .binary_search_by_key(&page.first_ordinal, |row| row.row_id)
+            .ok()?;
+        let end = self
+            .rows
+            .binary_search_by_key(&page.last_ordinal, |row| row.row_id)
+            .ok()
+            .map(|index| index + 1)?;
+        Some(start..end)
+    }
+
     pub fn write(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let bytes = encode_native(self)?;
@@ -157,7 +181,17 @@ impl Segment {
         let path = path.as_ref();
         let bytes = read_file(path)?;
         let mut segment = if bytes.starts_with(NATIVE_MAGIC) {
-            decode_native(&bytes)?
+            let version = native_version(&bytes)?;
+            match version {
+                NATIVE_VERSION => decode_native(&bytes)?,
+                STREAMING_NATIVE_VERSION => decode_streaming(&bytes, None)?,
+                other => {
+                    return Err(CellRevError::UnsupportedVersion {
+                        kind: "segment",
+                        version: other,
+                    })
+                }
+            }
         } else if bytes.starts_with(LEGACY_MAGIC) {
             decode_legacy(&bytes)?
         } else {
@@ -168,6 +202,52 @@ impl Segment {
         };
         segment.source_path = Some(path.to_path_buf());
         Ok(segment)
+    }
+
+    pub(crate) fn set_source_path(&mut self, path: PathBuf) {
+        self.source_path = Some(path);
+    }
+
+    pub(crate) fn from_streaming_parts(
+        segment_id: impl Into<String>,
+        schema: Schema,
+        rows: Vec<Row>,
+        page_size: u32,
+        pages: Vec<PageStats>,
+        dictionaries: Vec<Vec<String>>,
+        source_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let segment_id = segment_id.into();
+        validate_segment_id(&segment_id)?;
+        if page_size == 0 {
+            return Err(CellRevError::Schema("page size must be positive".into()));
+        }
+        let mut previous = None;
+        for row in &rows {
+            schema.validate_values(&row.values)?;
+            if previous == Some(row.row_id) {
+                return Err(CellRevError::Row(format!(
+                    "duplicate row id {}",
+                    row.row_id
+                )));
+            }
+            previous = Some(row.row_id);
+        }
+        if dictionaries.len() != schema.len() {
+            return Err(CellRevError::InvalidFormat(
+                "streaming dictionary column count mismatch".into(),
+            ));
+        }
+        Ok(Segment {
+            segment_id,
+            schema,
+            rows,
+            page_size,
+            pages,
+            dictionaries,
+            format: SegmentFormat::NativeV3,
+            source_path,
+        })
     }
 
     pub fn from_materialized(
@@ -278,7 +358,7 @@ impl LegacyV1 {
     }
 }
 
-fn validate_segment_id(segment_id: &str) -> Result<()> {
+pub(crate) fn validate_segment_id(segment_id: &str) -> Result<()> {
     if segment_id.is_empty() || segment_id.len() > 128 {
         return Err(CellRevError::Schema(
             "segment id must contain between 1 and 128 bytes".into(),
@@ -295,7 +375,26 @@ fn validate_segment_id(segment_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_page_stats(rows: &[Row], column_count: usize, page_size: u32) -> Vec<PageStats> {
+pub(crate) fn rebuild_page_stats(rows: &[Row], column_count: usize) -> Vec<PageStats> {
+    build_page_stats_from_stats(rows, column_count)
+}
+
+fn build_page_stats_from_stats(rows: &[Row], column_count: usize) -> Vec<PageStats> {
+    let mut columns = vec![ZoneMap::empty(); column_count];
+    for row in rows {
+        for (zone, value) in columns.iter_mut().zip(&row.values) {
+            zone.observe(value);
+        }
+    }
+    vec![PageStats {
+        first_ordinal: rows.first().map(|row| row.row_id).unwrap_or(0),
+        last_ordinal: rows.last().map(|row| row.row_id).unwrap_or(0),
+        row_count: rows.len() as u32,
+        columns,
+    }]
+}
+
+pub(crate) fn build_page_stats(rows: &[Row], column_count: usize, page_size: u32) -> Vec<PageStats> {
     rows.chunks(page_size as usize)
         .map(|chunk| {
             let mut columns = vec![ZoneMap::empty(); column_count];
@@ -682,6 +781,17 @@ fn decode_stats(bytes: &[u8], schema: &Schema) -> Result<Vec<PageStats>> {
     }
     input.finish()?;
     Ok(pages)
+}
+
+fn native_version(bytes: &[u8]) -> Result<u16> {
+    if bytes.len() < 6 {
+        return Err(CellRevError::InvalidFormat(
+            "segment is truncated before its version".into(),
+        ));
+    }
+    let mut version_bytes = [0u8; 2];
+    version_bytes.copy_from_slice(&bytes[4..6]);
+    Ok(u16::from_le_bytes(version_bytes))
 }
 
 fn validate_decoded_pages(

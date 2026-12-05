@@ -28,6 +28,8 @@ pub enum CellRevError {
     Conflict(String),
     NotFound(String),
     InjectedFailure(String),
+    IncompleteSegment(String),
+    BudgetExceeded(String),
 }
 
 impl CellRevError {
@@ -73,6 +75,12 @@ impl Display for CellRevError {
             CellRevError::Conflict(message) => write!(f, "conflict: {message}"),
             CellRevError::NotFound(message) => write!(f, "not found: {message}"),
             CellRevError::InjectedFailure(message) => write!(f, "injected failure: {message}"),
+            CellRevError::IncompleteSegment(message) => {
+                write!(f, "incomplete segment (no durable completion marker): {message}")
+            }
+            CellRevError::BudgetExceeded(message) => {
+                write!(f, "streaming memory budget exceeded: {message}")
+            }
         }
     }
 }

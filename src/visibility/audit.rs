@@ -303,4 +303,6 @@ fn is_managed(path: &Path) -> bool {
         || name.ends_with(".crd")
         || name.ends_with(".crm")
         || name.ends_with(".tmp")
+        || name == "segment.partial"
+        || name == "marker.crm"
 }

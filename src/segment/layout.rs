@@ -1,4 +1,5 @@
 use super::codec::{checksum, read_file, Decoder};
+use super::streaming::{STREAMING_MAGIC, STREAMING_VERSION, TRAILER_MAGIC, TRAILER_LEN};
 use crate::error::{CellRevError, Result};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -99,7 +100,16 @@ impl SegmentInspector {
 
     pub fn inspect_bytes(bytes: &[u8]) -> Result<EnvelopeInspection> {
         if bytes.starts_with(b"CRSG") {
-            inspect_native(bytes)
+            let version = if bytes.len() >= 6 {
+                u16::from_le_bytes([bytes[4], bytes[5]])
+            } else {
+                0
+            };
+            if version == STREAMING_VERSION {
+                inspect_streaming(bytes)
+            } else {
+                inspect_native(bytes)
+            }
         } else if bytes.starts_with(b"CRV1") {
             inspect_legacy(bytes)
         } else {
@@ -134,6 +144,8 @@ impl SegmentInspector {
                 "metadata" => "schema-and-identity",
                 "rows" | "legacy-payload" => "row-bearing-payload",
                 "stats" => "derived-statistics",
+                "footer" | "trailer" => "completion-marker",
+                label if label.starts_with("page-") => "row-bearing-payload",
                 _ => "unknown",
             };
             domains.push(domain.to_owned());
@@ -142,6 +154,185 @@ impl SegmentInspector {
         domains.dedup();
         Ok(domains)
     }
+}
+
+fn inspect_streaming(bytes: &[u8]) -> Result<EnvelopeInspection> {
+    let mut header = Decoder::new(bytes, "streaming segment envelope");
+    header.expect(STREAMING_MAGIC)?;
+    let version = header.u16()?;
+    let mut sections = Vec::new();
+    let mut structural_errors = Vec::new();
+    if version != STREAMING_VERSION {
+        structural_errors.push(format!("unsupported streaming version {version}"));
+    }
+    if bytes.len() < TRAILER_LEN as usize + 6 {
+        structural_errors.push(
+            "file ends before the completion trailer; segment is not finalized".into(),
+        );
+        return Ok(EnvelopeInspection {
+            path: None,
+            format: "native-v3-streaming".into(),
+            version,
+            file_length: bytes.len() as u64,
+            sections,
+            structural_errors,
+        });
+    }
+    let trailer_start = bytes.len() - TRAILER_LEN as usize;
+    let trailer_digest_at = bytes.len() - 8;
+    let trailer_body = &bytes[trailer_start..trailer_digest_at];
+    let mut digest_bytes = [0u8; 8];
+    digest_bytes.copy_from_slice(&bytes[trailer_digest_at..]);
+    let stored_digest = u64::from_le_bytes(digest_bytes);
+    if &trailer_body[..4] != TRAILER_MAGIC {
+        structural_errors.push(
+            "completion trailer magic missing; segment is an unfinished staging file".into(),
+        );
+        return Ok(EnvelopeInspection {
+            path: None,
+            format: "native-v3-streaming".into(),
+            version,
+            file_length: bytes.len() as u64,
+            sections,
+            structural_errors,
+        });
+    }
+    let trailer_health = if checksum(trailer_body) == stored_digest {
+        SectionHealth::Valid
+    } else {
+        SectionHealth::ChecksumMismatch {
+            expected: stored_digest,
+            actual: checksum(trailer_body),
+        }
+    };
+    let mut trailer = Decoder::new(trailer_body, "streaming trailer");
+    trailer.expect(TRAILER_MAGIC)?;
+    let trailer_version = trailer.u16()?;
+    let footer_offset = trailer.u64()?;
+    let footer_length = trailer.u64()?;
+    sections.push(SectionDescriptor {
+        label: "trailer".into(),
+        offset: trailer_start as u64,
+        length: TRAILER_LEN,
+        expected_checksum: stored_digest,
+        actual_checksum: Some(checksum(trailer_body)),
+        health: trailer_health,
+    });
+    if trailer_version != STREAMING_VERSION {
+        structural_errors.push(format!("trailer version {trailer_version} disagrees with header"));
+    }
+    let footer = inspect_frame(
+        bytes,
+        footer_offset as usize,
+        footer_length as usize,
+        "footer",
+        &mut structural_errors,
+    );
+    if let Some(descriptor) = footer {
+        let mut page_offsets = Vec::new();
+        if descriptor.health.is_valid() {
+            if let Some(payload) = frame_payload(bytes, &descriptor) {
+                page_offsets = parse_footer_frames(payload, &mut structural_errors);
+            }
+        }
+        sections.push(descriptor);
+        for (index, (offset, length)) in page_offsets.into_iter().enumerate() {
+            if let Some(descriptor) = inspect_frame(
+                bytes,
+                offset as usize,
+                length as usize,
+                &format!("page-{index}"),
+                &mut structural_errors,
+            ) {
+                sections.push(descriptor);
+            }
+        }
+    }
+    Ok(EnvelopeInspection {
+        path: None,
+        format: "native-v3-streaming".into(),
+        version,
+        file_length: bytes.len() as u64,
+        sections,
+        structural_errors,
+    })
+}
+
+fn frame_payload<'a>(bytes: &'a [u8], descriptor: &SectionDescriptor) -> Option<&'a [u8]> {
+    let range = descriptor.byte_range().ok()?;
+    if range.end + 16 > bytes.len() || range.len() < 16 {
+        return None;
+    }
+    Some(&bytes[range.start + 16..range.end])
+}
+
+fn parse_footer_frames(
+    payload: &[u8],
+    structural_errors: &mut Vec<String>,
+) -> Vec<(u64, u64)> {
+    let mut input = Decoder::new(payload, "streaming footer");
+    let parsed = (|| -> Result<Vec<(u64, u64)>> {
+        let _segment_id = input.string()?;
+        let _schema = input.schema()?;
+        let _page_size = input.u32()?;
+        let _total_rows = input.u64()?;
+        let _fingerprint = input.u64()?;
+        let page_count = input.u32()? as usize;
+        let mut locators = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            let offset = input.u64()?;
+            let length = input.u64()?;
+            locators.push((offset, length));
+        }
+        Ok(locators)
+    })();
+    match parsed {
+        Ok(locators) => locators,
+        Err(error) => {
+            structural_errors.push(format!("footer frame index unreadable: {error}"));
+            Vec::new()
+        }
+    }
+}
+
+fn inspect_frame(
+    bytes: &[u8],
+    offset: usize,
+    frame_length: usize,
+    label: &str,
+    structural_errors: &mut Vec<String>,
+) -> Option<SectionDescriptor> {
+    let end = match offset.checked_add(frame_length) {
+        Some(end) if end <= bytes.len() && frame_length >= 16 => end,
+        _ => {
+            structural_errors.push(format!(
+                "{label} frame {offset}..{} is outside the file",
+                offset + frame_length
+            ));
+            return None;
+        }
+    };
+    let mut header = Decoder::new(&bytes[offset..offset + 16], &format!("{label} frame header"));
+    let payload_len = header.u64().ok()?;
+    let expected = header.u64().ok()?;
+    let payload = &bytes[offset + 16..end];
+    let actual = checksum(payload);
+    if payload_len as usize != frame_length - 16 {
+        structural_errors.push(format!("{label} frame length field disagrees with trailer"));
+    }
+    let health = if actual == expected {
+        SectionHealth::Valid
+    } else {
+        SectionHealth::ChecksumMismatch { expected, actual }
+    };
+    Some(SectionDescriptor {
+        label: label.to_owned(),
+        offset: offset as u64,
+        length: frame_length as u64,
+        expected_checksum: expected,
+        actual_checksum: Some(actual),
+        health,
+    })
 }
 
 fn inspect_native(bytes: &[u8]) -> Result<EnvelopeInspection> {

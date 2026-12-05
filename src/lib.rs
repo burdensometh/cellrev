@@ -15,14 +15,20 @@ pub mod types;
 pub mod verify;
 pub mod visibility;
 
-pub use compact::{CompactOptions, CompactResult, CompactionPlan, Compactor, FaultPoint};
+pub use compact::{
+    CompactionMarker, CompactionPlan, CompactOptions, CompactResult, Compactor, FaultPoint,
+    StagedCompaction, StagedRecovery, Staging, VectorDisposition,
+};
 pub use delta::{DeltaBuilder, DeltaHistory, DeltaIndex, DeltaVector};
 pub use error::{CellRevError, Result};
 pub use scan::{CompareOp, Predicate, ScanMetrics, ScanOptions, ScanPlan, ScanResult, Scanner};
-pub use segment::{LegacyV1, Segment, SegmentBuilder, SegmentFormat, SegmentInspector};
+pub use segment::{
+    LegacyV1, MemoryBudget, Segment, SegmentBuilder, SegmentFormat, SegmentInspector,
+    StreamingFinish, StreamingSegmentWriter,
+};
 pub use types::{Column, DataType, Row, Schema, Value};
 pub use verify::{
     DifferentialRun, Issue, IssueKind, RepairAction, RepairPlan, ReportFormat, ReportRenderer,
-    SnapshotComparison, VerificationReport, Verifier, Workload, WorkloadSpec,
+    SlowInterpreter, SnapshotComparison, VerificationReport, Verifier, Workload, WorkloadSpec,
 };
 pub use visibility::{Catalog, CatalogAudit, CatalogAuditor, Manifest, PinnedView};

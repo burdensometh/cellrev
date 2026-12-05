@@ -91,7 +91,6 @@ impl ScanPlanner {
         };
         let mut predicate_columns = BTreeSet::new();
         options.predicate.referenced_columns(&mut predicate_columns);
-        let page_size = view.segment().page_size() as usize;
         let mut touches: BTreeMap<usize, BTreeMap<u64, BTreeSet<u64>>> = BTreeMap::new();
         for vector in view.vectors() {
             let row_ids = vector
@@ -101,15 +100,16 @@ impl ScanPlanner {
                 .copied()
                 .collect::<BTreeSet<_>>();
             for row_id in row_ids {
-                let row_index = view
-                    .segment()
-                    .rows()
-                    .binary_search_by_key(&row_id, |row| row.row_id)
-                    .map_err(|_| {
-                        CellRevError::Delta(format!("visible vector touches missing row {row_id}"))
-                    })?;
+                // Locate the persisted page by row id rather than dividing the
+                // row index: streaming segments may split a logical page
+                // across frames.
+                let page_index = view.segment().page_for_row(row_id).ok_or_else(|| {
+                    CellRevError::Delta(format!(
+                        "visible vector touches missing row {row_id}"
+                    ))
+                })?;
                 touches
-                    .entry(row_index / page_size)
+                    .entry(page_index)
                     .or_default()
                     .entry(vector.generation())
                     .or_default()

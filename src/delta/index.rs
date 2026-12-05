@@ -278,9 +278,7 @@ impl DeltaIndex {
 }
 
 fn page_index_for(segment: &Segment, row_id: u64) -> Result<usize> {
-    let row_index = segment
-        .rows()
-        .binary_search_by_key(&row_id, |row| row.row_id)
-        .map_err(|_| CellRevError::Delta(format!("row {row_id} is absent from base")))?;
-    Ok(row_index / segment.page_size() as usize)
+    segment.page_for_row(row_id).ok_or_else(|| {
+        CellRevError::Delta(format!("row {row_id} is absent from base"))
+    })
 }

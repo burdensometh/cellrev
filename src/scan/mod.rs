@@ -153,7 +153,6 @@ impl Scanner {
         }
         let mut metrics = ScanMetrics::default();
         let mut output = Vec::new();
-        let page_size = view.segment().page_size() as usize;
         for (page_index, page) in view.segment().pages().iter().enumerate() {
             metrics.pages_considered += 1;
             if options.enable_pruning
@@ -162,9 +161,15 @@ impl Scanner {
                 metrics.pages_skipped += 1;
                 continue;
             }
-            let start = page_index * page_size;
-            let end = (start + page_size).min(view.segment().rows().len());
-            for base in &view.segment().rows()[start..end] {
+            let range = view
+                .segment()
+                .row_range_for_page(page_index)
+                .ok_or_else(|| {
+                    CellRevError::InvalidFormat(format!(
+                        "page {page_index} has no matching rows in the segment"
+                    ))
+                })?;
+            for base in &view.segment().rows()[range] {
                 metrics.base_rows_considered += 1;
                 if let Some(row) = materialize_row(view, base, &mut metrics)? {
                     metrics.rows_materialized += 1;
@@ -248,9 +253,14 @@ fn page_may_match(
     if zone_may_match(predicate, page) {
         return Ok(true);
     }
-    let page_size = view.segment().page_size() as usize;
-    let start = page_index * page_size;
-    let end = (start + page_size).min(view.segment().rows().len());
+    let range = view
+        .segment()
+        .row_range_for_page(page_index)
+        .ok_or_else(|| {
+            CellRevError::InvalidFormat(format!(
+                "page {page_index} has no matching rows in the segment"
+            ))
+        })?;
     let touched: BTreeSet<u64> = view
         .vectors()
         .iter()
@@ -262,7 +272,7 @@ fn page_may_match(
                 .copied()
         })
         .filter(|row_id| {
-            view.segment().rows()[start..end]
+            view.segment().rows()[range.clone()]
                 .binary_search_by_key(row_id, |row| row.row_id)
                 .is_ok()
         })
