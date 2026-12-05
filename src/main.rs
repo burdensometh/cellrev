@@ -1,6 +1,7 @@
 use cellrev::{
     Catalog, Column, CompactOptions, Compactor, CompareOp, DataType, DeltaBuilder, LegacyV1,
-    Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, Value, Verifier,
+    Predicate, RepairOptions, Repairer, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder,
+    Value, Verifier,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,33 @@ fn run() -> cellrev::Result<()> {
         }
         "verify" => {
             let directory = required_path(args.next(), "catalog directory")?;
-            verify(&directory)
+            let mut auto_repair = false;
+            for argument in args {
+                match argument.as_str() {
+                    "--repair" | "--fix" => auto_repair = true,
+                    other => {
+                        return Err(cellrev::CellRevError::NotFound(format!(
+                            "unknown verify argument {other:?}"
+                        )))
+                    }
+                }
+            }
+            verify(&directory, auto_repair)
+        }
+        "repair" => {
+            let target = required_path(args.next(), "catalog directory or segment file")?;
+            let mut dry_run = false;
+            for argument in args {
+                match argument.as_str() {
+                    "--dry-run" | "--plan" => dry_run = true,
+                    other => {
+                        return Err(cellrev::CellRevError::NotFound(format!(
+                            "unknown repair argument {other:?}"
+                        )))
+                    }
+                }
+            }
+            repair(&target, dry_run)
         }
         "legacy" => {
             let output = required_path(args.next(), "legacy output")?;
@@ -63,7 +90,8 @@ fn print_usage() {
     println!("  cellrev inspect <catalog-dir>");
     println!("  cellrev scan <catalog-dir> [column op value]");
     println!("  cellrev compact <catalog-dir>");
-    println!("  cellrev verify <catalog-dir>");
+    println!("  cellrev verify <catalog-dir> [--repair]");
+    println!("  cellrev repair <catalog-dir|segment.crs> [--dry-run]");
     println!("  cellrev legacy <output.crs>");
     println!("operators: eq ne lt le gt ge; value 'null' maps to is-null for eq");
 }
@@ -252,9 +280,45 @@ fn compact(directory: &Path) -> cellrev::Result<()> {
     Ok(())
 }
 
-fn verify(directory: &Path) -> cellrev::Result<()> {
+fn verify(directory: &Path, auto_repair: bool) -> cellrev::Result<()> {
     let catalog = Catalog::open(directory)?;
     let report = Verifier::verify_catalog(&catalog, true);
+    print_verify_report(&report);
+    if report.is_valid() {
+        return Ok(());
+    }
+    if !auto_repair {
+        return Err(cellrev::CellRevError::Conflict(format!(
+            "verification found {} issue(s); run `cellrev repair {}` to rebuild recoverable statistics",
+            report.issues.len(),
+            directory.display()
+        )));
+    }
+
+    // `verify --repair` executes the same gate and atomic commit as the
+    // dedicated repair command; non-statistics failures are rejected by the
+    // repair gate and surface as an error without mutation.
+    println!(
+        "{{\"kind\":\"repair-start\",\"target\":{}}}",
+        json_path(directory)
+    );
+    let outcome = Repairer::repair_path(directory, RepairOptions::default())?;
+    print_repair_outcome(outcome);
+
+    let catalog = Catalog::open(directory)?;
+    let report = Verifier::verify_catalog(&catalog, true);
+    print_verify_report(&report);
+    if report.is_valid() {
+        Ok(())
+    } else {
+        Err(cellrev::CellRevError::Conflict(format!(
+            "verification still found {} issue(s) after repair",
+            report.issues.len()
+        )))
+    }
+}
+
+fn print_verify_report(report: &cellrev::VerificationReport) {
     println!(
         "{{\"revision\":{},\"segment_rows\":{},\"live_rows\":{},\"vectors\":{},\"referenced_files\":{},\"issues\":{}}}",
         report.revision.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
@@ -277,13 +341,58 @@ fn verify(directory: &Path) -> cellrev::Result<()> {
             escape_text(&issue.message)
         );
     }
-    if report.is_valid() {
-        Ok(())
-    } else {
-        Err(cellrev::CellRevError::Conflict(format!(
-            "verification found {} issue(s)",
-            report.issues.len()
-        )))
+}
+
+fn repair(target: &Path, dry_run: bool) -> cellrev::Result<()> {
+    let outcome = Repairer::repair_path(
+        target,
+        RepairOptions {
+            dry_run,
+            ..RepairOptions::default()
+        },
+    )?;
+    print_repair_outcome(outcome);
+    Ok(())
+}
+
+fn print_repair_outcome(outcome: cellrev::RepairOutcome) {
+    match outcome {
+        cellrev::RepairOutcome::Segment(report) => {
+            println!(
+                "{{\"kind\":\"repair\",\"scope\":\"segment\",\"path\":{},\"status\":\"{:?}\",\"rows\":{},\"pages\":{},\"page_size\":{},\"input_bytes\":{},\"output_bytes\":{},\"repaired_checksum\":\"{:016x}\",\"damage\":{}}}",
+                json_path(&report.path),
+                report.status,
+                report.rows,
+                report.pages,
+                report.page_size,
+                report.input_bytes,
+                report.output_bytes,
+                report.repaired_checksum,
+                report
+                    .damage
+                    .map(|damage| format!("\"{damage:?}\""))
+                    .unwrap_or_else(|| "null".into()),
+            );
+        }
+        cellrev::RepairOutcome::Catalog(report) => {
+            println!(
+                "{{\"kind\":\"repair\",\"scope\":\"catalog\",\"root\":{},\"status\":\"{:?}\",\"previous_revision\":{},\"new_revision\":{},\"old_segment\":{},\"new_segment\":{},\"manifest\":{},\"base_rows\":{},\"live_rows\":{},\"vectors\":{},\"segment_reused\":{},\"manifest_reused\":{},\"removed_temporaries\":{},\"dry_run\":{}}}",
+                json_path(&report.root),
+                report.status,
+                report.previous_revision,
+                report.new_revision.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+                json_path(&report.old_segment_path),
+                report.new_segment_path.as_ref().map(|path| json_path(path)).unwrap_or_else(|| "null".into()),
+                report.manifest_path.as_ref().map(|path| json_path(path)).unwrap_or_else(|| "null".into()),
+                report.base_rows,
+                report.live_rows,
+                report.vectors,
+                report.segment_reused,
+                report.manifest_reused,
+                report.removed_temporary_files,
+                report.dry_run,
+            );
+        }
     }
 }
 
@@ -316,6 +425,10 @@ fn parse_op(value: &str) -> cellrev::Result<CompareOp> {
 
 fn escape(path: &Path) -> String {
     escape_text(&path.display().to_string())
+}
+
+fn json_path(path: &Path) -> String {
+    format!("\"{}\"", escape(path))
 }
 
 fn escape_text(text: &str) -> String {

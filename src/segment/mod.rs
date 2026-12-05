@@ -1,7 +1,9 @@
 pub(crate) mod codec;
 mod layout;
+mod repair;
 
 pub use layout::{EnvelopeInspection, SectionDescriptor, SectionHealth, SegmentInspector};
+pub use repair::{rebuild_statistics, RebuiltStatistics, StatsDamage};
 
 use crate::error::{CellRevError, Result};
 use crate::types::{DataType, Row, Schema, Value};
@@ -344,7 +346,7 @@ fn encode_native(segment: &Segment) -> Result<Vec<u8>> {
     let metadata = metadata.into_bytes();
 
     let rows = encode_columns(segment)?;
-    let stats = encode_stats(segment)?;
+    let stats = encode_stats(&segment.pages)?;
 
     let mut output = Encoder::new();
     output.raw(NATIVE_MAGIC);
@@ -418,10 +420,10 @@ fn encode_columns(segment: &Segment) -> Result<Vec<u8>> {
     Ok(output.into_bytes())
 }
 
-fn encode_stats(segment: &Segment) -> Result<Vec<u8>> {
+fn encode_stats(pages: &[PageStats]) -> Result<Vec<u8>> {
     let mut output = Encoder::new();
-    output.u32(segment.pages.len() as u32);
-    for page in &segment.pages {
+    output.u32(pages.len() as u32);
+    for page in pages {
         output.u64(page.first_ordinal);
         output.u64(page.last_ordinal);
         output.u32(page.row_count);

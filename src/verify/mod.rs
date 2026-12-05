@@ -1,6 +1,8 @@
 use crate::error::{CellRevError, Result};
+use crate::repair::{CatalogRepairReport, RepairOptions, Repairer, SegmentRepairReport};
 use crate::scan::{exact_rows_by_id, ScanMetrics};
 use crate::segment::codec::{checksum, read_file, Decoder};
+use crate::segment::SegmentInspector;
 use crate::types::Row;
 use crate::visibility::{Catalog, PinnedView};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,11 +95,19 @@ impl Verifier {
         let view = match catalog.pin() {
             Ok(view) => view,
             Err(error) => {
+                let segment_path = catalog.resolve_relative_path(&manifest.segment_path).ok();
+                let (kind, recoverable) = match segment_path.as_deref() {
+                    Some(path) => classify_pin_failure(path, &error),
+                    None => (
+                        classify_open_error(&error),
+                        is_statistics_repair_error(&error),
+                    ),
+                };
                 report.issues.push(Issue {
-                    kind: classify_open_error(&error),
-                    path: None,
+                    kind,
+                    path: segment_path,
                     message: error.to_string(),
-                    recoverable: matches!(error, CellRevError::ChecksumMismatch { ref section, .. } if section.contains("stats")),
+                    recoverable,
                 });
                 return report;
             }
@@ -179,6 +189,27 @@ impl Verifier {
             manual_actions: manual,
         })
     }
+
+    /// Execute a statistics rebuild for a standalone segment file (the
+    /// `RebuildStatistics` action produced by [`Verifier::plan_segment_repair`]).
+    /// The strict validation gate rejects any metadata, row payload, or
+    /// schema failure before the atomic commit.
+    pub fn repair_statistics_segment(
+        path: impl AsRef<Path>,
+        options: RepairOptions,
+    ) -> Result<SegmentRepairReport> {
+        Repairer::repair_segment_file(path, options)
+    }
+
+    /// Execute the catalog-aware statistics repair: a new repaired segment
+    /// and a new manifest revision are published; the segment pinned by the
+    /// previous manifest is left untouched.
+    pub fn repair_statistics_catalog(
+        catalog: &Catalog,
+        options: RepairOptions,
+    ) -> Result<CatalogRepairReport> {
+        Repairer::repair_catalog(catalog, options)
+    }
 }
 
 pub struct SlowInterpreter;
@@ -226,10 +257,10 @@ impl SlowInterpreter {
 }
 
 fn classify_open_error(error: &CellRevError) -> IssueKind {
+    if is_statistics_repair_error(error) {
+        return IssueKind::CorruptStatistics;
+    }
     match error {
-        CellRevError::ChecksumMismatch { section, .. } if section.contains("stats") => {
-            IssueKind::CorruptStatistics
-        }
         CellRevError::ChecksumMismatch { section, .. } if section.contains("row") => {
             IssueKind::CorruptRows
         }
@@ -237,6 +268,48 @@ fn classify_open_error(error: &CellRevError) -> IssueKind {
         CellRevError::Manifest(_) => IssueKind::ManifestMismatch,
         _ => IssueKind::CorruptMetadata,
     }
+}
+
+/// Whether an open failure is confined to the derived statistics section and
+/// therefore recoverable by recomputing page maps from validated metadata
+/// and rows. Row/metadata/schema failures never match.
+pub(crate) fn is_statistics_repair_error(error: &CellRevError) -> bool {
+    match error {
+        CellRevError::ChecksumMismatch { section, .. } => section.contains("stats"),
+        CellRevError::InvalidFormat(message) => {
+            message.contains("statistic")
+                || message.contains("zone map")
+                || message.contains("page row-id bounds")
+        }
+        _ => false,
+    }
+}
+
+/// Refine a catalog pin failure against the actual segment envelope so that
+/// structural damage located in the stats section (for example a truncated
+/// final section whose low-level error does not name the section) is reported
+/// as a recoverable `CorruptStatistics` issue, while metadata/row damage is
+/// never marked repairable.
+fn classify_pin_failure(segment_path: &Path, error: &CellRevError) -> (IssueKind, bool) {
+    if is_statistics_repair_error(error) {
+        return (IssueKind::CorruptStatistics, true);
+    }
+    if let Ok(inspection) = SegmentInspector::inspect(segment_path) {
+        let damaged = inspection.damaged_sections();
+        if !damaged.is_empty() && damaged.iter().all(|section| section.label == "stats") {
+            return (IssueKind::CorruptStatistics, true);
+        }
+        if damaged
+            .iter()
+            .any(|section| section.label == "rows" || section.label == "legacy-payload")
+        {
+            return (IssueKind::CorruptRows, false);
+        }
+        if damaged.iter().any(|section| section.label == "metadata") {
+            return (IssueKind::CorruptMetadata, false);
+        }
+    }
+    (classify_open_error(error), false)
 }
 
 fn inspect_orphans(root: &Path, referenced: &BTreeSet<PathBuf>, report: &mut VerificationReport) {

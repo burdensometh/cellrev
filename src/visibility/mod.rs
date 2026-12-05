@@ -184,6 +184,12 @@ impl Catalog {
         &self.root
     }
 
+    /// Resolve a manifest-stored catalog-relative path against the catalog
+    /// root using the same safety rules as manifest pinning.
+    pub fn resolve_relative_path(&self, relative: &str) -> Result<PathBuf> {
+        resolve_catalog_path(&self.root, relative)
+    }
+
     pub fn current_manifest(&self) -> Result<Manifest> {
         let (revision, expected_checksum) = self.read_current()?;
         let path = self.manifest_path(revision);
@@ -334,6 +340,84 @@ impl Catalog {
             revision: manifest.revision,
             manifest_path: self.manifest_path(manifest.revision),
             idempotent: false,
+        })
+    }
+
+    /// Publish the manifest that switches the catalog to a statistics-repaired
+    /// segment. Unlike compaction this preserves every committed vector
+    /// reference and the compaction watermark: only the segment pointer and
+    /// revision chain change.
+    ///
+    /// The commit is idempotent across interrupted attempts. If the target
+    /// manifest revision already exists with identical decoded contents (a
+    /// prior attempt durably wrote the manifest but died before rewriting
+    /// `CURRENT`), the manifest is reused and only the `CURRENT` pointer is
+    /// (re)published. A same-revision manifest with different content is a
+    /// conflict and is never overwritten.
+    pub fn commit_statistics_repair(
+        &self,
+        expected_revision: u64,
+        new_segment_path: &Path,
+    ) -> Result<PublishReceipt> {
+        let current = self.current_manifest()?;
+        if current.revision != expected_revision {
+            return Err(CellRevError::Conflict(format!(
+                "statistics repair used revision {expected_revision}, current is {}",
+                current.revision
+            )));
+        }
+        let replacement = Segment::open(new_segment_path)?;
+        if replacement.segment_id() != current.segment_id {
+            return Err(CellRevError::Manifest(
+                "statistics repair changed the stable segment id".into(),
+            ));
+        }
+        if replacement.schema_fingerprint() != current.schema_fingerprint {
+            return Err(CellRevError::Manifest(
+                "statistics repair changed the schema fingerprint".into(),
+            ));
+        }
+        let candidate = Manifest {
+            revision: current.revision + 1,
+            segment_id: current.segment_id.clone(),
+            schema_fingerprint: current.schema_fingerprint,
+            segment_path: make_catalog_relative(&self.root, new_segment_path)?,
+            vectors: current.vectors.clone(),
+            compacted_through: current.compacted_through,
+            parent_revision: Some(current.revision),
+        };
+        candidate.validate()?;
+        let manifest_path = self.manifest_path(candidate.revision);
+        let envelope = encode_manifest(&candidate)?;
+
+        let mut reused_manifest = false;
+        let manifest_bytes = if manifest_path.exists() {
+            let existing = read_file(&manifest_path)?;
+            let decoded = decode_manifest(&existing)?;
+            if decoded != candidate {
+                return Err(CellRevError::Conflict(format!(
+                    "manifest revision {} already exists with different content",
+                    candidate.revision
+                )));
+            }
+            reused_manifest = true;
+            existing
+        } else {
+            atomic_write(&manifest_path, &envelope)?;
+            envelope
+        };
+
+        let mut current_pointer = Encoder::new();
+        current_pointer.raw(CURRENT_MAGIC);
+        current_pointer.u16(MANIFEST_VERSION);
+        current_pointer.u64(candidate.revision);
+        current_pointer.u64(checksum(&manifest_bytes));
+        atomic_write(&self.root.join("CURRENT"), &current_pointer.into_bytes())?;
+
+        Ok(PublishReceipt {
+            revision: candidate.revision,
+            manifest_path,
+            idempotent: reused_manifest,
         })
     }
 

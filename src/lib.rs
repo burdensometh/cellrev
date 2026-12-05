@@ -9,6 +9,7 @@
 pub mod compact;
 pub mod delta;
 pub mod error;
+pub mod repair;
 pub mod scan;
 pub mod segment;
 pub mod types;
@@ -18,8 +19,14 @@ pub mod visibility;
 pub use compact::{CompactOptions, CompactResult, CompactionPlan, Compactor, FaultPoint};
 pub use delta::{DeltaBuilder, DeltaHistory, DeltaIndex, DeltaVector};
 pub use error::{CellRevError, Result};
+pub use repair::{
+    repair_catalog, repair_path, repair_segment_file, CatalogRepairReport, RepairFaultPoint,
+    RepairOptions, RepairOutcome, RepairStatus, Repairer, SegmentRepairReport,
+};
 pub use scan::{CompareOp, Predicate, ScanMetrics, ScanOptions, ScanPlan, ScanResult, Scanner};
-pub use segment::{LegacyV1, Segment, SegmentBuilder, SegmentFormat, SegmentInspector};
+pub use segment::{
+    LegacyV1, Segment, SegmentBuilder, SegmentFormat, SegmentInspector, StatsDamage,
+};
 pub use types::{Column, DataType, Row, Schema, Value};
 pub use verify::{
     DifferentialRun, Issue, IssueKind, RepairAction, RepairPlan, ReportFormat, ReportRenderer,
