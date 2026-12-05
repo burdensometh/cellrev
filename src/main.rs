@@ -34,6 +34,13 @@ fn run() -> cellrev::Result<()> {
             let value = args.next();
             scan(&directory, column, op, value)
         }
+        "explain" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            let column = args.next();
+            let op = args.next();
+            let value = args.next();
+            explain(&directory, column, op, value)
+        }
         "compact" => {
             let directory = required_path(args.next(), "catalog directory")?;
             compact(&directory)
@@ -62,6 +69,7 @@ fn print_usage() {
     println!("  cellrev demo <catalog-dir>");
     println!("  cellrev inspect <catalog-dir>");
     println!("  cellrev scan <catalog-dir> [column op value]");
+    println!("  cellrev explain <catalog-dir> [column op value]");
     println!("  cellrev compact <catalog-dir>");
     println!("  cellrev verify <catalog-dir>");
     println!("  cellrev legacy <output.crs>");
@@ -177,6 +185,42 @@ fn inspect(directory: &Path) -> cellrev::Result<()> {
     Ok(())
 }
 
+fn parse_predicate(
+    view: &cellrev::PinnedView,
+    column: Option<String>,
+    op: Option<String>,
+    value: Option<String>,
+) -> cellrev::Result<Predicate> {
+    match (column, op, value) {
+        (None, None, None) => Ok(Predicate::All),
+        (Some(column), Some(op), Some(value)) => {
+            let index = view.segment().schema().index_of(&column).ok_or_else(|| {
+                cellrev::CellRevError::Predicate(format!("unknown column {column}"))
+            })?;
+            if value.eq_ignore_ascii_case("null") {
+                match op.as_str() {
+                    "eq" => Ok(Predicate::IsNull { column: index }),
+                    "ne" => Ok(Predicate::IsNotNull { column: index }),
+                    _ => Err(cellrev::CellRevError::Predicate(
+                        "null only supports eq or ne".into(),
+                    )),
+                }
+            } else {
+                let operation = parse_op(&op)?;
+                let data_type = view.segment().schema().column(index)?.data_type;
+                Ok(Predicate::compare(
+                    index,
+                    operation,
+                    Value::parse_for(data_type, &value)?,
+                ))
+            }
+        }
+        _ => Err(cellrev::CellRevError::Predicate(
+            "scan filter requires column, operator, and value".into(),
+        )),
+    }
+}
+
 fn scan(
     directory: &Path,
     column: Option<String>,
@@ -185,34 +229,7 @@ fn scan(
 ) -> cellrev::Result<()> {
     let catalog = Catalog::open(directory)?;
     let view = catalog.pin()?;
-    let predicate = match (column, op, value) {
-        (None, None, None) => Predicate::All,
-        (Some(column), Some(op), Some(value)) => {
-            let index = view.segment().schema().index_of(&column).ok_or_else(|| {
-                cellrev::CellRevError::Predicate(format!("unknown column {column}"))
-            })?;
-            if value.eq_ignore_ascii_case("null") {
-                match op.as_str() {
-                    "eq" => Predicate::IsNull { column: index },
-                    "ne" => Predicate::IsNotNull { column: index },
-                    _ => {
-                        return Err(cellrev::CellRevError::Predicate(
-                            "null only supports eq or ne".into(),
-                        ))
-                    }
-                }
-            } else {
-                let operation = parse_op(&op)?;
-                let data_type = view.segment().schema().column(index)?.data_type;
-                Predicate::compare(index, operation, Value::parse_for(data_type, &value)?)
-            }
-        }
-        _ => {
-            return Err(cellrev::CellRevError::Predicate(
-                "scan filter requires column, operator, and value".into(),
-            ))
-        }
-    };
+    let predicate = parse_predicate(&view, column, op, value)?;
     let result = Scanner::scan(
         &view,
         ScanOptions {
@@ -229,6 +246,32 @@ fn scan(
         result.metrics.pages_skipped,
         result.metrics.rows_materialized,
         result.metrics.rows_returned
+    );
+    Ok(())
+}
+
+fn explain(
+    directory: &Path,
+    column: Option<String>,
+    op: Option<String>,
+    value: Option<String>,
+) -> cellrev::Result<()> {
+    let catalog = Catalog::open(directory)?;
+    let view = catalog.pin()?;
+    let predicate = parse_predicate(&view, column, op, value)?;
+    let plan = cellrev::scan::ScanPlanner::plan(
+        &view,
+        &ScanOptions {
+            predicate,
+            ..ScanOptions::default()
+        },
+    )?;
+    for line in plan.explain_lines() {
+        println!("{line}");
+    }
+    println!(
+        "{{\"planned_reads\":{},\"planned_skips\":{}}}",
+        plan.planned_reads, plan.planned_skips
     );
     Ok(())
 }

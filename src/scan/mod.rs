@@ -281,44 +281,151 @@ fn page_may_match(
     Ok(false)
 }
 
-pub(crate) fn zone_may_match(predicate: &Predicate, page: &PageStats) -> bool {
-    match predicate {
-        Predicate::All => true,
-        Predicate::Compare { column, op, value } => page
-            .columns
-            .get(*column)
-            .map(|zone| compare_zone(zone, *op, value))
-            .unwrap_or(true),
-        Predicate::IsNull { column } => page
-            .columns
-            .get(*column)
-            .map(|zone| zone.null_count > 0)
-            .unwrap_or(true),
-        Predicate::IsNotNull { column } => page
-            .columns
-            .get(*column)
-            .map(|zone| zone.non_null_count > 0)
-            .unwrap_or(true),
-        Predicate::And(left, right) => zone_may_match(left, page) && zone_may_match(right, page),
-        Predicate::Or(left, right) => zone_may_match(left, page) || zone_may_match(right, page),
-        Predicate::Not(_) => true,
+/// Abstract, three-valued summary of a predicate over the *base* rows of one
+/// page.
+///
+/// `may_true` means it is possible that some base row evaluates to TRUE and
+/// `may_false` means it is possible that some base row evaluates to FALSE. Both
+/// are conservative over-approximations: when a flag is `false` the corresponding
+/// outcome is impossible. Rows whose comparison is UNKNOWN because a collation
+/// column is NULL contribute to neither flag, so UNKNOWN is never mistaken for
+/// TRUE.
+///
+/// Keeping both flags lets `NOT` be handled soundly: NOT flips TRUE and FALSE
+/// while leaving UNKNOWN fixed, so `not()` simply swaps the two flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ZoneTruth {
+    pub(crate) may_true: bool,
+    pub(crate) may_false: bool,
+}
+
+impl ZoneTruth {
+    /// No base row can be TRUE or FALSE (e.g. every row is NULL for a
+    /// comparison column). A page with this truth contributes no matched row.
+    const NEVER: Self = Self {
+        may_true: false,
+        may_false: false,
+    };
+
+    /// At least one base row may be TRUE and at least one may be FALSE.
+    const MAYBE: Self = Self {
+        may_true: true,
+        may_false: true,
+    };
+
+    /// Every base row is TRUE (`Predicate::All`).
+    const ALWAYS_TRUE: Self = Self {
+        may_true: true,
+        may_false: false,
+    };
+
+    fn and(self, other: Self) -> Self {
+        Self {
+            // A row is TRUE only when both sides are TRUE on that same row.
+            may_true: self.may_true && other.may_true,
+            // A single FALSE side makes the conjunction FALSE for its row.
+            may_false: self.may_false || other.may_false,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            // A single TRUE side makes the disjunction TRUE for its row.
+            may_true: self.may_true || other.may_true,
+            // A row is FALSE only when both sides are FALSE on that same row.
+            may_false: self.may_false && other.may_false,
+        }
+    }
+
+    fn not(self) -> Self {
+        // Three-valued NOT: TRUE <-> FALSE, UNKNOWN stays UNKNOWN. Swapping the
+        // flags therefore preserves the exact `IS NULL` / `IS NOT NULL`
+        // complement and never promotes UNKNOWN to TRUE.
+        Self {
+            may_true: self.may_false,
+            may_false: self.may_true,
+        }
     }
 }
 
-fn compare_zone(zone: &ZoneMap, op: CompareOp, value: &Value) -> bool {
+pub(crate) fn zone_truth(predicate: &Predicate, page: &PageStats) -> ZoneTruth {
+    match predicate {
+        Predicate::All => ZoneTruth::ALWAYS_TRUE,
+        Predicate::Compare { column, op, value } => page
+            .columns
+            .get(*column)
+            .map(|zone| compare_zone_truth(zone, *op, value))
+            .unwrap_or(ZoneTruth::MAYBE),
+        Predicate::IsNull { column } => page
+            .columns
+            .get(*column)
+            .map(|zone| ZoneTruth {
+                may_true: zone.null_count > 0,
+                may_false: zone.non_null_count > 0,
+            })
+            .unwrap_or(ZoneTruth::MAYBE),
+        Predicate::IsNotNull { column } => page
+            .columns
+            .get(*column)
+            .map(|zone| ZoneTruth {
+                may_true: zone.non_null_count > 0,
+                may_false: zone.null_count > 0,
+            })
+            .unwrap_or(ZoneTruth::MAYBE),
+        Predicate::And(left, right) => zone_truth(left, page).and(zone_truth(right, page)),
+        Predicate::Or(left, right) => zone_truth(left, page).or(zone_truth(right, page)),
+        Predicate::Not(inner) => zone_truth(inner, page).not(),
+    }
+}
+
+/// True when some base row of the page may satisfy the predicate. This is the
+/// only direction needed to decide whether the base page itself can be skipped.
+pub(crate) fn zone_may_match(predicate: &Predicate, page: &PageStats) -> bool {
+    zone_truth(predicate, page).may_true
+}
+
+fn compare_zone_truth(zone: &ZoneMap, op: CompareOp, value: &Value) -> ZoneTruth {
+    // NULLs never compare TRUE or FALSE: every NULL comparison is UNKNOWN. When
+    // the page holds no non-null value, no comparison can therefore match and
+    // none can be FALSE either.
     let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
-        return false;
+        return ZoneTruth::NEVER;
     };
-    let min_cmp = min.same_type_compare(value);
-    let max_cmp = max.same_type_compare(value);
-    match (op, min_cmp, max_cmp) {
-        (CompareOp::Eq, Some(min), Some(max)) => !min.is_gt() && !max.is_lt(),
-        (CompareOp::Ne, Some(_), Some(_)) => !(min == value && max == value),
-        (CompareOp::Lt, Some(min), _) => min.is_lt(),
-        (CompareOp::Le, Some(min), _) => !min.is_gt(),
-        (CompareOp::Gt, _, Some(max)) => max.is_gt(),
-        (CompareOp::Ge, _, Some(max)) => !max.is_lt(),
-        _ => true,
+    let (Some(min_cmp), Some(max_cmp)) = (
+        min.same_type_compare(value),
+        max.same_type_compare(value),
+    ) else {
+        // Defensive: a type mismatch cannot be decided from statistics, so do
+        // not claim the page is excludable.
+        return ZoneTruth::MAYBE;
+    };
+    let value_within_bounds = min_cmp != Ordering::Greater && max_cmp != Ordering::Less;
+    let all_non_null_equal_value = min_cmp == Ordering::Equal && max_cmp == Ordering::Equal;
+    match op {
+        CompareOp::Eq => ZoneTruth {
+            may_true: value_within_bounds,
+            may_false: !all_non_null_equal_value,
+        },
+        CompareOp::Ne => ZoneTruth {
+            may_true: !all_non_null_equal_value,
+            may_false: value_within_bounds,
+        },
+        CompareOp::Lt => ZoneTruth {
+            may_true: min_cmp == Ordering::Less,
+            may_false: max_cmp != Ordering::Less,
+        },
+        CompareOp::Le => ZoneTruth {
+            may_true: min_cmp != Ordering::Greater,
+            may_false: max_cmp == Ordering::Greater,
+        },
+        CompareOp::Gt => ZoneTruth {
+            may_true: max_cmp == Ordering::Greater,
+            may_false: min_cmp != Ordering::Greater,
+        },
+        CompareOp::Ge => ZoneTruth {
+            may_true: max_cmp != Ordering::Less,
+            may_false: min_cmp == Ordering::Less,
+        },
     }
 }
 

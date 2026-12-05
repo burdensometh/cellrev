@@ -205,6 +205,26 @@ impl Workload {
                     "not-equal",
                     Predicate::compare(2, CompareOp::Eq, Value::Utf8("c7".into())).negate(),
                 ),
+                (
+                    "not-range",
+                    Predicate::compare(1, CompareOp::Ge, Value::Int64(-30_000))
+                        .and(Predicate::compare(1, CompareOp::Le, Value::Int64(30_000)))
+                        .negate(),
+                ),
+                (
+                    "not-tag-eq",
+                    Predicate::IsNotNull { column: 4 }.negate(),
+                ),
+                (
+                    "or-range-or-null",
+                    Predicate::compare(1, CompareOp::Gt, Value::Int64(80_000))
+                        .or(Predicate::IsNull { column: 4 }),
+                ),
+                (
+                    "or-not-category",
+                    Predicate::compare(2, CompareOp::Eq, Value::Utf8("c0".into()))
+                        .or(Predicate::compare(3, CompareOp::Eq, Value::Bool(false)).negate()),
+                ),
             ];
         let mut cases = Vec::new();
         for (name, predicate) in predicates {

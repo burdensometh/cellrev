@@ -1,3 +1,4 @@
+use cellrev::scan::{PageDecisionKind, ScanPlanner};
 use cellrev::{
     Catalog, Column, CompactOptions, Compactor, CompareOp, DataType, DeltaBuilder, FaultPoint,
     LegacyV1, Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, Value,
@@ -285,4 +286,291 @@ fn null_comparison_uses_three_valued_logic() {
         result.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
         vec![1]
     );
+}
+
+fn assert_pruning_matches_reference(view: &cellrev::PinnedView, predicate: Predicate) {
+    let optimized = Scanner::scan(
+        view,
+        ScanOptions {
+            predicate: predicate.clone(),
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let reference = Scanner::scan(
+        view,
+        ScanOptions {
+            predicate,
+            enable_pruning: false,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        optimized.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+        reference.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+    );
+}
+
+/// Six base rows over three two-row pages. Generation 1 touches page 0 (update
+/// row 0) and page 1 (delete row 2); page 2 is untouched, so pruning can prove it
+/// empty when its zone maps exclude the predicate.
+fn catalog_with_sparse_deltas() -> (PathBuf, Catalog) {
+    let directory = temp("sparse");
+    let segment = SegmentBuilder::new("seg-sparse", schema())
+        .page_size(2)
+        .extend(vec![
+            Row::new(0, vec![Value::Utf8("a".into()), Value::Int64(1), Value::Null, Value::Bool(true)]),
+            Row::new(1, vec![Value::Utf8("b".into()), Value::Int64(2), Value::Utf8("old".into()), Value::Bool(true)]),
+            Row::new(2, vec![Value::Utf8("c".into()), Value::Int64(30), Value::Utf8("keep".into()), Value::Bool(false)]),
+            Row::new(3, vec![Value::Utf8("d".into()), Value::Int64(40), Value::Null, Value::Bool(true)]),
+            Row::new(4, vec![Value::Utf8("e".into()), Value::Int64(500), Value::Utf8("x".into()), Value::Bool(true)]),
+            Row::new(5, vec![Value::Utf8("f".into()), Value::Int64(600), Value::Null, Value::Bool(true)]),
+        ])
+        .build()
+        .unwrap();
+    let base_path = directory.join("base.crs");
+    segment.write(&base_path).unwrap();
+    let catalog = Catalog::create(&directory, &base_path).unwrap();
+    let first = DeltaBuilder::new(&segment, 1, "sparse")
+        .unwrap()
+        .update_named(0, "score", Value::Int64(25))
+        .unwrap()
+        .delete(2)
+        .unwrap()
+        .build()
+        .unwrap();
+    let path = directory.join("sparse.crd");
+    first.write(&path).unwrap();
+    catalog.append_vector(&path, Some(1)).unwrap();
+    (directory, catalog)
+}
+
+#[test]
+fn not_never_promotes_unknown_to_true() {
+    let (_directory, catalog) = catalog_with_vectors();
+    let view = catalog.pin().unwrap();
+    // Column 2 (`note`) is NULL on rows 0 and 3 and "new"/"keep" on 1/2, and row
+    // 2 is deleted by a visible delete vector. Page 0 therefore contains a NULL,
+    // and NOT(Eq "keep") must not return the NULL row: NULL comparisons are
+    // UNKNOWN, so NOT UNKNOWN stays UNKNOWN and stays filtered out.
+    assert_pruning_matches_reference(
+        &view,
+        Predicate::compare(2, CompareOp::Eq, Value::Utf8("keep".into())).negate(),
+    );
+    // NOT(IsNull) is exactly IsNotNull: no NULL row may leak through the negation.
+    let is_not_null = Scanner::scan(
+        &view,
+        ScanOptions {
+            predicate: Predicate::IsNull { column: 2 }.negate(),
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let is_not_null_ref = Scanner::scan(
+        &view,
+        ScanOptions {
+            predicate: Predicate::IsNotNull { column: 2 },
+            enable_pruning: false,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(is_not_null.rows, is_not_null_ref.rows);
+    assert_eq!(
+        is_not_null.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+
+#[test]
+fn not_comparison_prunes_untouched_pages_and_stays_consistent() {
+    let (directory, catalog) = catalog_with_sparse_deltas();
+    let view = catalog.pin().unwrap();
+    // Page 2 (`score` 500, 600) cannot match NOT(Ge 20) because both rows are
+    // >= 20, and no visible delta touches the page, so NOT pruning must skip it.
+    let predicate = Predicate::compare(1, CompareOp::Ge, Value::Int64(20)).negate();
+    let plan = ScanPlanner::plan(
+        &view,
+        &ScanOptions {
+            predicate: predicate.clone(),
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let decision = plan.decision(2).unwrap();
+    assert_eq!(decision.decision, PageDecisionKind::SkipProvenEmpty, "{decision:?}");
+    assert!(decision.reason.contains("zone maps exclude the predicate"));
+    assert_pruning_matches_reference(&view, predicate);
+    drop(directory);
+}
+
+#[test]
+fn or_is_skipped_only_when_every_branch_excludes_the_page() {
+    let (_directory, catalog) = catalog_with_sparse_deltas();
+    let view = catalog.pin().unwrap();
+    // Both branches exclude page 2, which no delta touches: the OR is provably
+    // empty there.
+    let plan = ScanPlanner::plan(
+        &view,
+        &ScanOptions {
+            predicate: Predicate::compare(1, CompareOp::Lt, Value::Int64(0))
+                .or(Predicate::compare(1, CompareOp::Gt, Value::Int64(700))),
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan.decision(2).unwrap().decision,
+        PageDecisionKind::SkipProvenEmpty
+    );
+    // Page 1 is excluded by both branches too, but a visible delete touches it, so
+    // it must still be read.
+    assert_eq!(
+        plan.decision(1).unwrap().decision,
+        PageDecisionKind::ReadDeltaMayEnter
+    );
+    // Page 0 admits `score < 0`? No; it is excluded by both branches as well, but
+    // the row-0 update touches it, so it is read for the delta.
+    assert_eq!(
+        plan.decision(0).unwrap().decision,
+        PageDecisionKind::ReadDeltaMayEnter
+    );
+    assert_pruning_matches_reference(
+        &view,
+        Predicate::compare(1, CompareOp::Lt, Value::Int64(0))
+            .or(Predicate::compare(1, CompareOp::Gt, Value::Int64(700))),
+    );
+    assert_pruning_matches_reference(
+        &view,
+        Predicate::compare(1, CompareOp::Lt, Value::Int64(5))
+            .or(Predicate::IsNull { column: 2 }),
+    );
+}
+
+#[test]
+fn or_branch_hit_by_delta_keeps_page() {
+    let (_directory, catalog) = catalog_with_vectors();
+    let view = catalog.pin().unwrap();
+    // Page 0 has base `score` {1, 2}; generation 1 updates row 0 to 25. The OR
+    // branch `score >= 20` is excluded by base zone maps, but the delta enters,
+    // so page 0 must be read.
+    let plan = ScanPlanner::plan(
+        &view,
+        &ScanOptions {
+            predicate: Predicate::compare(1, CompareOp::Ge, Value::Int64(20)),
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.decision(0).unwrap().decision, PageDecisionKind::ReadDeltaMayEnter);
+    assert_eq!(plan.decision(1).unwrap().decision, PageDecisionKind::ReadBaseMayMatch);
+}
+
+#[test]
+fn plan_decisions_agree_with_scan_skips_and_reference_rows() {
+    let (_directory, catalog) = catalog_with_sparse_deltas();
+    let view = catalog.pin().unwrap();
+    let predicates = vec![
+        Predicate::compare(1, CompareOp::Ge, Value::Int64(20)),
+        Predicate::compare(1, CompareOp::Ge, Value::Int64(20)).negate(),
+        Predicate::compare(1, CompareOp::Lt, Value::Int64(0))
+            .or(Predicate::compare(1, CompareOp::Gt, Value::Int64(700))),
+        Predicate::IsNull { column: 2 }.or(Predicate::IsNotNull { column: 3 }),
+        Predicate::compare(2, CompareOp::Eq, Value::Utf8("x".into())).negate(),
+        Predicate::compare(1, CompareOp::Eq, Value::Int64(25)).negate(),
+    ];
+    for predicate in predicates {
+        let options = ScanOptions {
+            predicate: predicate.clone(),
+            ..ScanOptions::default()
+        };
+        let plan = ScanPlanner::plan(&view, &options).unwrap();
+        let optimized = Scanner::scan(&view, options.clone()).unwrap();
+        let reference = Scanner::scan(
+            &view,
+            ScanOptions {
+                predicate,
+                enable_pruning: false,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        // The planner is a conservative pre-pass: it can only skip a page it has
+        // proven empty from base zone maps plus delta presence, while the scanner
+        // additionally materializes delta-touched rows before deciding. The plan
+        // must therefore never skip a page the scanner reads.
+        assert!(
+            plan.planned_skips <= optimized.metrics.pages_skipped as usize,
+            "plan skipped a page the scanner still read"
+        );
+        assert!(plan.planned_reads >= 1);
+        assert_eq!(
+            optimized.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+            reference.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+            "pruned scan diverged from pruning-disabled scan"
+        );
+        for page in &plan.pages {
+            if page.decision == PageDecisionKind::SkipProvenEmpty
+                || page.decision == PageDecisionKind::ReadDeltaMayEnter
+            {
+                assert!(!page.reason.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn workload_differential_covers_three_valued_not_and_or() {
+    let directory = temp("workload");
+    let spec = cellrev::WorkloadSpec {
+        rows: 512,
+        page_size: 16,
+        generations: 2,
+        updates_per_generation: 32,
+        deletes_per_generation: 4,
+        seed: 7,
+    };
+    let run = cellrev::Workload::run(&directory, &spec).unwrap();
+    assert!(run.is_correct(), "cases diverged from the reference scan");
+    // The new NOT/OR cases must actually exercise the pruned path.
+    for case in &run.cases {
+        assert!(case.pages_considered > 0);
+    }
+    drop(directory);
+}
+
+#[test]
+fn is_null_and_is_not_null_are_exact_complements() {
+    let (_directory, catalog) = catalog_with_vectors();
+    let view = catalog.pin().unwrap();
+    let live = Scanner::materialize_all(&view).unwrap();
+    let is_null = Scanner::scan(
+        &view,
+        ScanOptions {
+            predicate: Predicate::IsNull { column: 2 },
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let is_not_null = Scanner::scan(
+        &view,
+        ScanOptions {
+            predicate: Predicate::IsNotNull { column: 2 },
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let mut union: Vec<u64> = is_null
+        .rows
+        .iter()
+        .chain(is_not_null.rows.iter())
+        .map(|row| row.row_id)
+        .collect();
+    union.sort_unstable();
+    let expected: Vec<u64> = live.iter().map(|row| row.row_id).collect();
+    assert_eq!(union, expected);
+    assert!(is_null.rows.iter().all(|row| live
+        .iter()
+        .any(|live_row| live_row.row_id == row.row_id && live_row.values[2] == Value::Null)));
 }

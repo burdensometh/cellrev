@@ -141,18 +141,21 @@ impl ScanPlanner {
             } else if base_may_match {
                 (
                     PageDecisionKind::ReadBaseMayMatch,
-                    "base zone maps cannot exclude the predicate".to_owned(),
+                    "base zone-map abstract state still admits a TRUE base row".to_owned(),
                 )
             } else if !touching_rows.is_empty() {
+                // With `base_may_match == false` the base zone maps admit no
+                // TRUE base row; a visible delta touching the page can still
+                // materialize one, so the page must be read.
                 (
                     PageDecisionKind::ReadDeltaMayEnter,
-                    "base bounds exclude the predicate but visible deltas touch the page"
+                    "base zone maps exclude the predicate but visible deltas touch the page"
                         .to_owned(),
                 )
             } else {
                 (
                     PageDecisionKind::SkipProvenEmpty,
-                    "base bounds exclude the predicate and no visible delta touches the page"
+                    "base zone maps exclude the predicate and no visible delta touches the page"
                         .to_owned(),
                 )
             };
