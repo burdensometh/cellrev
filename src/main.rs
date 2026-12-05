@@ -1,6 +1,7 @@
 use cellrev::{
     Catalog, Column, CompactOptions, Compactor, CompareOp, DataType, DeltaBuilder, LegacyV1,
-    Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, Value, Verifier,
+    Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, UpgradeOptions,
+    Upgrader, Value, Verifier,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,30 @@ fn run() -> cellrev::Result<()> {
             let output = required_path(args.next(), "legacy output")?;
             write_legacy(&output)
         }
+        "legacy-demo" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            demo_legacy(&directory)
+        }
+        "upgrade" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            let output = args.next().map(PathBuf::from);
+            upgrade_catalog(&directory, output)
+        }
+        "upgrade-plan" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            let output = args.next().map(PathBuf::from);
+            upgrade_plan(&directory, output)
+        }
+        "rollback" => {
+            let directory = required_path(args.next(), "catalog directory")?;
+            let revision = match args.next() {
+                Some(text) => Some(text.parse::<u64>().map_err(|_| {
+                    cellrev::CellRevError::NotFound(format!("invalid rollback revision {text:?}"))
+                })?),
+                None => None,
+            };
+            rollback_catalog(&directory, revision)
+        }
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -65,6 +90,10 @@ fn print_usage() {
     println!("  cellrev compact <catalog-dir>");
     println!("  cellrev verify <catalog-dir>");
     println!("  cellrev legacy <output.crs>");
+    println!("  cellrev legacy-demo <catalog-dir>");
+    println!("  cellrev upgrade-plan <catalog-dir> [output.crs]");
+    println!("  cellrev upgrade <catalog-dir> [output.crs]");
+    println!("  cellrev rollback <catalog-dir> [revision]");
     println!("operators: eq ne lt le gt ge; value 'null' maps to is-null for eq");
 }
 
@@ -128,6 +157,14 @@ fn sample_segment() -> cellrev::Result<Segment> {
 }
 
 fn demo(directory: &Path) -> cellrev::Result<()> {
+    demo_with(directory, false)
+}
+
+fn demo_legacy(directory: &Path) -> cellrev::Result<()> {
+    demo_with(directory, true)
+}
+
+fn demo_with(directory: &Path, legacy_base: bool) -> cellrev::Result<()> {
     std::fs::create_dir_all(directory)
         .map_err(|error| cellrev::CellRevError::io(directory, error))?;
     if directory.join("CURRENT").exists() {
@@ -137,8 +174,16 @@ fn demo(directory: &Path) -> cellrev::Result<()> {
         )));
     }
     let segment = sample_segment()?;
-    let base_path = directory.join("base.crs");
-    segment.write(&base_path)?;
+    let base_path = directory.join(if legacy_base {
+        "base-v1.crs"
+    } else {
+        "base.crs"
+    });
+    if legacy_base {
+        LegacyV1::write(&segment, &base_path)?;
+    } else {
+        segment.write(&base_path)?;
+    }
     let catalog = Catalog::create(directory, &base_path)?;
     let first = DeltaBuilder::new(&segment, 1, "credit-and-region-correction")?
         .update_named(1, "balance", Value::Int64(160))?
@@ -296,6 +341,86 @@ fn write_legacy(path: &Path) -> cellrev::Result<()> {
         escape(path),
         reopened.format(),
         reopened.row_count()
+    );
+    Ok(())
+}
+
+fn upgrade_output(
+    directory: &Path,
+    output: Option<PathBuf>,
+) -> cellrev::Result<(Catalog, PathBuf)> {
+    let catalog = Catalog::open(directory)?;
+    let current = catalog.current_manifest()?;
+    let default = Upgrader::default_output_path(&catalog, current.revision);
+    let output = match output {
+        Some(path) => path,
+        // For an already-published upgrade reuse the manifest's own replacement
+        // path so retries never point at a second file.
+        None => match Upgrader::plan(&catalog, &default) {
+            Ok(plan) if plan.already_upgraded => plan.replacement_path,
+            _ => default,
+        },
+    };
+    Ok((catalog, output))
+}
+
+fn upgrade_plan(directory: &Path, output: Option<PathBuf>) -> cellrev::Result<()> {
+    let (catalog, output) = upgrade_output(directory, output)?;
+    let plan = Upgrader::plan(&catalog, &output)?;
+    println!(
+        "{{\"source_revision\":{},\"source_format\":\"{:?}\",\"source_rows\":{},\"source_live_rows\":{},\"source_vectors\":{},\"source_max_generation\":{},\"replacement_revision\":{},\"state\":\"{:?}\",\"replacement\":\"{}\",\"already_upgraded\":{}}}",
+        plan.source_revision,
+        plan.source_format,
+        plan.source_row_count,
+        plan.source_live_rows,
+        plan.source_vectors,
+        plan.source_max_generation,
+        plan.replacement_revision,
+        plan.state,
+        escape(&plan.replacement_path),
+        plan.already_upgraded
+    );
+    Ok(())
+}
+
+fn upgrade_catalog(directory: &Path, output: Option<PathBuf>) -> cellrev::Result<()> {
+    let (catalog, output) = upgrade_output(directory, output)?;
+    let revision = catalog.current_manifest()?.revision;
+    let mut options = UpgradeOptions::new(&output);
+    options.expected_revision = Some(revision);
+    let result = Upgrader::upgrade(&catalog, options)?;
+    println!(
+        "{{\"previous_revision\":{},\"new_revision\":{},\"segment_id\":\"{}\",\"source_format\":\"{:?}\",\"replacement_format\":\"{:?}\",\"input_rows\":{},\"live_rows\":{},\"input_vectors\":{},\"compacted_through\":{},\"replacement\":\"{}\",\"idempotent\":{},\"slow_reference_equal\":{},\"snapshot_equal\":{},\"predicate_cases\":{},\"source_checksum\":{},\"replacement_checksum\":{}}}",
+        result.previous_revision,
+        result.new_revision,
+        escape_text(&result.segment_id),
+        result.source_format,
+        result.replacement_format,
+        result.input_rows,
+        result.live_rows,
+        result.input_vectors,
+        result.compacted_through,
+        escape(&result.replacement_path),
+        result.idempotent,
+        result.verification.slow_reference_equal,
+        result.verification.snapshot_equal,
+        result.verification.predicate_cases,
+        result.verification.source_checksum,
+        result.verification.replacement_checksum
+    );
+    Ok(())
+}
+
+fn rollback_catalog(directory: &Path, revision: Option<u64>) -> cellrev::Result<()> {
+    let catalog = Catalog::open(directory)?;
+    let result = Upgrader::rollback(&catalog, revision)?;
+    println!(
+        "{{\"previous_revision\":{},\"restored_revision\":{},\"current_revision\":{},\"idempotent\":{},\"format\":\"{:?}\"}}",
+        result.previous_revision,
+        result.restored_revision,
+        result.current_revision,
+        result.idempotent,
+        catalog.pin()?.segment().format()
     );
     Ok(())
 }

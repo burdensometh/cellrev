@@ -1,7 +1,7 @@
 use cellrev::{
     Catalog, Column, CompactOptions, Compactor, CompareOp, DataType, DeltaBuilder, FaultPoint,
-    LegacyV1, Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, Value,
-    Verifier,
+    LegacyV1, Predicate, Row, ScanOptions, Scanner, Schema, Segment, SegmentBuilder, SegmentFormat,
+    UpgradeFaultPoint, UpgradeOptions, UpgradeState, Upgrader, Value, Verifier,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -285,4 +285,250 @@ fn null_comparison_uses_three_valued_logic() {
         result.rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
         vec![1]
     );
+}
+
+fn legacy_catalog_with_vectors() -> (PathBuf, Catalog) {
+    let directory = temp("legacy-upgrade");
+    let segment = base();
+    let legacy_path = directory.join("legacy-base.crs");
+    LegacyV1::write(&segment, &legacy_path).unwrap();
+    let catalog = Catalog::create(&directory, &legacy_path).unwrap();
+    let first = DeltaBuilder::new(&segment, 1, "upgrade-u1")
+        .unwrap()
+        .update_named(0, "score", Value::Int64(25))
+        .unwrap()
+        .update_named(1, "note", Value::Utf8("new".into()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let first_path = directory.join("legacy-one.crd");
+    first.write(&first_path).unwrap();
+    catalog.append_vector(&first_path, Some(1)).unwrap();
+    let second = DeltaBuilder::new(&segment, 2, "upgrade-d2")
+        .unwrap()
+        .delete(2)
+        .unwrap()
+        .build()
+        .unwrap();
+    let second_path = directory.join("legacy-two.crd");
+    second.write(&second_path).unwrap();
+    catalog.append_vector(&second_path, Some(2)).unwrap();
+    (directory, catalog)
+}
+
+fn upgrade_options(output: &PathBuf) -> UpgradeOptions {
+    let mut options = UpgradeOptions::new(output);
+    options.expected_revision = Some(3);
+    options
+}
+
+#[test]
+fn upgrade_plan_marks_pending_for_legacy_catalog() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let output = directory.join("legacy-v2.crs");
+    let plan = Upgrader::plan(&catalog, &output).unwrap();
+    assert_eq!(plan.source_revision, 3);
+    assert_eq!(plan.source_format, SegmentFormat::LegacyV1);
+    assert_eq!(plan.source_row_count, 4);
+    assert_eq!(plan.source_live_rows, 3);
+    assert_eq!(plan.source_vectors, 2);
+    assert_eq!(plan.source_max_generation, 2);
+    assert_eq!(plan.replacement_revision, 4);
+    assert_eq!(plan.state, UpgradeState::Pending);
+    assert!(!plan.already_upgraded);
+    assert_eq!(catalog.current_manifest().unwrap().revision, 3);
+    drop(directory);
+}
+
+#[test]
+fn upgrade_migrates_legacy_base_and_preserves_visible_deltas() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let legacy_view = catalog.pin().unwrap();
+    assert_eq!(legacy_view.segment().format(), SegmentFormat::LegacyV1);
+    let before = Scanner::materialize_all(&legacy_view).unwrap();
+    let output = directory.join("legacy-v2.crs");
+    let result = Upgrader::upgrade(&catalog, upgrade_options(&output)).unwrap();
+    assert_eq!(result.previous_revision, 3);
+    assert_eq!(result.new_revision, 4);
+    assert_eq!(result.source_format, SegmentFormat::LegacyV1);
+    assert_eq!(result.replacement_format, SegmentFormat::NativeV2);
+    assert_eq!(result.compacted_through, 2);
+    assert!(result.verification.snapshot_equal);
+    assert_eq!(
+        result.verification.source_checksum,
+        result.verification.replacement_checksum
+    );
+
+    let upgraded = catalog.pin().unwrap();
+    assert_eq!(upgraded.segment().format(), SegmentFormat::NativeV2);
+    assert_eq!(
+        upgraded.segment().segment_id(),
+        legacy_view.segment().segment_id()
+    );
+    assert_eq!(upgraded.segment().schema(), legacy_view.segment().schema());
+    assert_eq!(Scanner::materialize_all(&upgraded).unwrap(), before);
+    assert!(upgraded.vectors().is_empty());
+    // stable row ids and nulls survive
+    let rows = Scanner::materialize_all(&upgraded).unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+        vec![0, 1, 3]
+    );
+    assert!(rows[0].values[2].is_null());
+    assert_eq!(rows[0].values[1], Value::Int64(25));
+    assert_eq!(rows[1].values[2], Value::Utf8("new".into()));
+    // old readers that pinned the legacy manifest still see the legacy view
+    assert_eq!(Scanner::materialize_all(&legacy_view).unwrap(), before);
+    // the scalar and pruned scanners agree before and after
+    Verifier::compare_materialization(&upgraded).unwrap();
+    let report = Verifier::verify_catalog(&catalog, true);
+    assert!(report.is_valid(), "{:?}", report.issues);
+    drop(directory);
+}
+
+#[test]
+fn upgrade_retry_after_each_fault_is_single_valid_replacement() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let output = directory.join("legacy-v2.crs");
+    let before = Scanner::materialize_all(&catalog.pin().unwrap()).unwrap();
+
+    for fault in [
+        UpgradeFaultPoint::BeforeReplacementWrite,
+        UpgradeFaultPoint::AfterReplacementWrite,
+        UpgradeFaultPoint::AfterManifestWrite,
+    ] {
+        let mut options = upgrade_options(&output);
+        options.fault_point = fault;
+        assert!(Upgrader::upgrade(&catalog, options).is_err(), "{fault:?}");
+        // CURRENT never moved on an interrupted upgrade
+        assert_eq!(catalog.current_manifest().unwrap().revision, 3);
+        let view = catalog.pin().unwrap();
+        assert_eq!(view.segment().format(), SegmentFormat::LegacyV1);
+        assert_eq!(Scanner::materialize_all(&view).unwrap(), before);
+    }
+
+    let result = Upgrader::upgrade(&catalog, upgrade_options(&output)).unwrap();
+    assert_eq!(result.new_revision, 4);
+    assert_eq!(result.verification.snapshot_equal, true);
+    assert_eq!(
+        Scanner::materialize_all(&catalog.pin().unwrap()).unwrap(),
+        before
+    );
+
+    // Exactly one v2 replacement file and one manifest for revision 4 exist.
+    let replacements = fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".crs"))
+        .filter(|entry| {
+            let path = entry.path();
+            matches!(
+                Segment::open(&path).map(|s| s.format()),
+                Ok(SegmentFormat::NativeV2)
+            )
+        })
+        .count();
+    assert_eq!(replacements, 1);
+    let mut revision_four = 0;
+    for entry in fs::read_dir(&directory).unwrap().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("manifest-") && name.ends_with(".crm") {
+            let number: u64 = name
+                .trim_start_matches("manifest-")
+                .trim_end_matches(".crm")
+                .parse()
+                .unwrap();
+            if number == 4 {
+                revision_four += 1;
+            }
+        }
+    }
+    assert_eq!(revision_four, 1);
+    drop(directory);
+}
+
+#[test]
+fn upgrade_after_publish_is_idempotent_and_rollback_restores_legacy_current() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let output = directory.join("legacy-v2.crs");
+    let original_current = fs::read(directory.join("CURRENT")).unwrap();
+    let before = Scanner::materialize_all(&catalog.pin().unwrap()).unwrap();
+
+    let mut options = upgrade_options(&output);
+    options.fault_point = UpgradeFaultPoint::AfterPublish;
+    assert!(Upgrader::upgrade(&catalog, options).is_err());
+    assert_eq!(catalog.current_manifest().unwrap().revision, 4);
+
+    // Retrying after the commit point resolves to the already-published view.
+    let retried = Upgrader::upgrade(&catalog, upgrade_options(&output)).unwrap();
+    assert!(retried.idempotent);
+    assert_eq!(retried.new_revision, 4);
+    assert_eq!(retried.previous_revision, 3);
+    assert_eq!(
+        Scanner::materialize_all(&catalog.pin().unwrap()).unwrap(),
+        before
+    );
+
+    // Rollback rewrites CURRENT to the byte-identical original pointer.
+    let rolled = Upgrader::rollback(&catalog, None).unwrap();
+    assert_eq!(rolled.restored_revision, 3);
+    assert_eq!(rolled.current_revision, 3);
+    assert_eq!(
+        fs::read(directory.join("CURRENT")).unwrap(),
+        original_current
+    );
+    let restored = catalog.pin().unwrap();
+    assert_eq!(restored.segment().format(), SegmentFormat::LegacyV1);
+    assert_eq!(Scanner::materialize_all(&restored).unwrap(), before);
+    drop(directory);
+}
+
+#[test]
+fn upgrade_rejects_overwriting_the_legacy_source() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let legacy_path = directory.join("legacy-base.crs");
+    let options = upgrade_options(&legacy_path);
+    assert!(Upgrader::upgrade(&catalog, options).is_err());
+    assert_eq!(catalog.current_manifest().unwrap().revision, 3);
+    assert_eq!(
+        Segment::open(&legacy_path).unwrap().format(),
+        SegmentFormat::LegacyV1
+    );
+    drop(directory);
+}
+
+#[test]
+fn upgrade_plan_tracks_staged_state_after_interruption() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let output = directory.join("legacy-v2.crs");
+    let mut options = upgrade_options(&output);
+    options.fault_point = UpgradeFaultPoint::AfterManifestWrite;
+    assert!(Upgrader::upgrade(&catalog, options).is_err());
+    assert_eq!(catalog.current_manifest().unwrap().revision, 3);
+    let plan = Upgrader::plan(&catalog, &output).unwrap();
+    assert_eq!(plan.state, UpgradeState::ManifestStaged);
+    assert!(plan.replacement_staged);
+    assert!(plan.manifest_staged);
+    drop(directory);
+}
+
+#[test]
+fn upgrade_refuses_second_replacement_at_a_different_path() {
+    let (directory, catalog) = legacy_catalog_with_vectors();
+    let output = directory.join("legacy-v2.crs");
+    let mut options = upgrade_options(&output);
+    options.fault_point = UpgradeFaultPoint::AfterReplacementWrite;
+    assert!(Upgrader::upgrade(&catalog, options).is_err());
+    // A retry at a different path must not create a second valid replacement.
+    let other = directory.join("legacy-v2-alt.crs");
+    let mut retry = upgrade_options(&other);
+    retry.expected_revision = Some(3);
+    assert!(Upgrader::upgrade(&catalog, retry).is_err());
+    assert_eq!(catalog.current_manifest().unwrap().revision, 3);
+    assert!(!other.exists());
+    // Resuming at the recorded path completes the upgrade.
+    let result = Upgrader::upgrade(&catalog, upgrade_options(&output)).unwrap();
+    assert_eq!(result.new_revision, 4);
+    drop(directory);
 }

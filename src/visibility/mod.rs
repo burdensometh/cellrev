@@ -425,11 +425,140 @@ impl Catalog {
             )));
         }
         atomic_write(&manifest_path, &bytes)?;
+        self.write_current_pointer(manifest.revision, checksum(&bytes))
+    }
+
+    pub(crate) fn manifest_path_for(&self, revision: u64) -> PathBuf {
+        self.manifest_path(revision)
+    }
+
+    pub(crate) fn resolve_relative(&self, relative: &str) -> Result<PathBuf> {
+        resolve_catalog_path(&self.root, relative)
+    }
+
+    pub(crate) fn catalog_relative(&self, target: &Path) -> Result<String> {
+        make_catalog_relative(&self.root, target)
+    }
+
+    /// Like `catalog_relative`, but the target itself may not exist yet. The
+    /// parent directory is canonicalized and the file name appended, so callers
+    /// can stage a not-yet-written replacement deterministically.
+    pub(crate) fn catalog_relative_target(&self, target: &Path) -> Result<String> {
+        let file_name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| CellRevError::Manifest("upgrade output has no file name".into()))?;
+        if file_name.is_empty() || file_name == "." || file_name == ".." || file_name.contains('/')
+        {
+            return Err(CellRevError::Manifest(
+                "upgrade output file name is unsafe".into(),
+            ));
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| CellRevError::Manifest("upgrade output has no parent".into()))?;
+        let root =
+            fs::canonicalize(&self.root).map_err(|error| CellRevError::io(&self.root, error))?;
+        let parent = fs::canonicalize(parent).map_err(|error| CellRevError::io(parent, error))?;
+        let relative = parent.strip_prefix(&root).map_err(|_| {
+            CellRevError::Manifest(format!(
+                "{} is outside catalog {}",
+                target.display(),
+                root.display()
+            ))
+        })?;
+        let mut components = Vec::new();
+        for component in relative.components() {
+            let text = component
+                .as_os_str()
+                .to_str()
+                .ok_or_else(|| CellRevError::Manifest("catalog path is not valid UTF-8".into()))?;
+            if text.is_empty() || text == "." || text == ".." {
+                return Err(CellRevError::Manifest(
+                    "unsafe catalog-relative path".into(),
+                ));
+            }
+            components.push(text.to_owned());
+        }
+        components.push(file_name.to_owned());
+        Ok(components.join("/"))
+    }
+
+    /// Returns true when a manifest file already exists and decodes to exactly
+    /// the supplied manifest (same revision, parent, segment, watermark, vectors).
+    pub(crate) fn manifest_file_matches(&self, manifest: &Manifest) -> Result<bool> {
+        let path = self.manifest_path(manifest.revision);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let existing = decode_manifest(&read_file(&path)?)?;
+        Ok(&existing == manifest)
+    }
+
+    /// Durably writes a manifest file without touching `CURRENT`. If the file
+    /// already exists it must decode to the same manifest; a conflicting file
+    /// is never overwritten. Returns true when a new file was written.
+    pub(crate) fn ensure_manifest_file(&self, manifest: &Manifest) -> Result<bool> {
+        manifest.validate()?;
+        let path = self.manifest_path(manifest.revision);
+        if path.exists() {
+            if !self.manifest_file_matches(manifest)? {
+                return Err(CellRevError::Conflict(format!(
+                    "manifest revision {} already exists with different content",
+                    manifest.revision
+                )));
+            }
+            return Ok(false);
+        }
+        let bytes = encode_manifest(manifest)?;
+        match atomic_write(&path, &bytes) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                // Another writer may have installed the same revision first.
+                if path.exists() && self.manifest_file_matches(manifest)? {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Atomically rewrites `CURRENT` to point at an already durable manifest
+    /// file. The pointer checksum is taken from the file's actual bytes, so the
+    /// result is byte-for-byte reproducible.
+    pub(crate) fn point_current_to(&self, manifest: &Manifest) -> Result<()> {
+        let path = self.manifest_path(manifest.revision);
+        let bytes = read_file(&path)?;
+        let stored = decode_manifest(&bytes)?;
+        if &stored != manifest {
+            return Err(CellRevError::Conflict(format!(
+                "manifest revision {} does not match the requested upgrade",
+                manifest.revision
+            )));
+        }
+        self.write_current_pointer(manifest.revision, checksum(&bytes))
+    }
+
+    pub(crate) fn point_current_to_revision(&self, revision: u64) -> Result<()> {
+        let path = self.manifest_path(revision);
+        let bytes = read_file(&path)?;
+        let manifest = decode_manifest(&bytes)?;
+        if manifest.revision != revision {
+            return Err(CellRevError::Manifest(format!(
+                "manifest file for revision {revision} contains {}",
+                manifest.revision
+            )));
+        }
+        self.write_current_pointer(revision, checksum(&bytes))
+    }
+
+    fn write_current_pointer(&self, revision: u64, digest: u64) -> Result<()> {
         let mut current = Encoder::new();
         current.raw(CURRENT_MAGIC);
         current.u16(MANIFEST_VERSION);
-        current.u64(manifest.revision);
-        current.u64(checksum(&bytes));
+        current.u64(revision);
+        current.u64(digest);
         atomic_write(&self.root.join("CURRENT"), &current.into_bytes())
     }
 

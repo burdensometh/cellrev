@@ -12,6 +12,7 @@ pub mod error;
 pub mod scan;
 pub mod segment;
 pub mod types;
+pub mod upgrade;
 pub mod verify;
 pub mod visibility;
 
@@ -21,6 +22,10 @@ pub use error::{CellRevError, Result};
 pub use scan::{CompareOp, Predicate, ScanMetrics, ScanOptions, ScanPlan, ScanResult, Scanner};
 pub use segment::{LegacyV1, Segment, SegmentBuilder, SegmentFormat, SegmentInspector};
 pub use types::{Column, DataType, Row, Schema, Value};
+pub use upgrade::{
+    UpgradeFaultPoint, UpgradeOptions, UpgradePlan, UpgradeResult, UpgradeState,
+    UpgradeVerification, Upgrader,
+};
 pub use verify::{
     DifferentialRun, Issue, IssueKind, RepairAction, RepairPlan, ReportFormat, ReportRenderer,
     SnapshotComparison, VerificationReport, Verifier, Workload, WorkloadSpec,

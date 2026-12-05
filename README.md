@@ -34,5 +34,36 @@ The legacy command writes the actual v1 row-major format used by the compatibili
 cargo run -- legacy /tmp/cellrev-v1.crs
 ```
 
+## Upgrading a legacy v1 base
+
+A catalog whose base segment is the real row-major v1 format can be migrated
+in place. The upgrade materializes the pinned legacy view once, stages a native
+v2 replacement that carries exact page statistics and the same stable row IDs,
+then publishes a manifest whose `compacted_through` watermark suppresses the
+delta vectors that were already materialized. This is an interruptible,
+resumable procedure:
+
+```bash
+cargo run -- legacy-demo /tmp/cellrev-legacy   # build a legacy catalog fixture
+cargo run -- upgrade-plan /tmp/cellrev-legacy  # shows Pending/Staged/Published
+cargo run -- upgrade /tmp/cellrev-legacy       # migrate, then verify
+cargo run -- rollback /tmp/cellrev-legacy      # restore the original CURRENT
+```
+
+- Old readers pinned on the legacy manifest keep reading the legacy base; only
+the `CURRENT` swap changes what new readers see.
+- Every retry reuses the same deterministic replacement path, so an interrupted
+run can never produce two valid replacements. A staged replacement is
+re-materialized from the legacy source, never from another replacement, so
+vectors are not applied twice.
+- An upgrade that was interrupted before the `CURRENT` swap leaves the catalog
+on the old revision; the replacement and/or staged manifest are reused on retry.
+- `rollback` rewrites `CURRENT` to the unmodified parent manifest (byte-identical
+  to the original pointer), restoring the legacy base for new readers.
+- Before publication the upgrade proves the optimized scanner equals the
+  independent slow interpreter and, after publication, compares the before/after
+  snapshots value-for-value across every visible predicate. `verify` remains
+  the post-condition check.
+
 The verifier distinguishes row-bearing corruption from a damaged statistics section when producing a repair plan. It never proposes reconstructing cell payloads from statistics.
 
